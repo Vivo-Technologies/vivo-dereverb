@@ -1,37 +1,41 @@
--- Vivo~Dereverb  1.1.0.0
+-- Vivo~Dereverb  2.0.0.0
 -- Auth: PM   Client: Vivo (internal)   Date: 12/01/26
--- Purpose: measure the room's RT60 with a test signal and the room mic, then cut the reverb tail on
---          the mic with None / Low / Med / High settings worked out from the measurement.
+-- Purpose: room tuning for a mic. A sine test finds the room's reverberant frequencies and reverb time,
+--          grades the room, and applies EQ cuts + reverb tail reduction to the mic (Low / Medium / High).
 -- How it works:
---   Measure: noise floor (test muted) -> play the test signal for Burst Time -> cut it hard -> time the
---   decay on the mic (T20, shorter if the room is noisy) -> repeat Averages times -> RT60 = median.
---   A second meter reads the test signal itself, so every run also measures the meter's own decay
---   (Meter Limit). A room that decays nearly as fast as the meter is flagged: its RT60 is an upper bound.
---   Reduction: Mic In -> High-Pass -> Downward Expander -> Output Gain -> Mic Out. The expander threshold
---   sits a margin below the talker's speech level (tracked live), never closer than 6 dB to the noise
---   floor, so the audible part of the tail is pushed down between words. Release follows RT60. None = flat.
---   This cuts the reverb tail between words (a dynamics method). It does not remove reverb inside words.
--- @controls: Reduction (Text); ReductionSelect (Button/Toggle, count 4); Measure (Button/Trigger);
---   Cancel (Button/Trigger); Measuring (Indicator/Led); RT60 (Knob); MeterLimit (Knob); NoiseFloor (Knob);
---   TestAtMic (Knob); SpeechLevel (Knob); MicLevel (Indicator/Meter); TestFile (Text); TestLevel (Knob);
---   BurstTime (Knob); Averages (Knob); MuteMicWhileMeasuring (Button/Toggle); Applied (Indicator/Text);
---   Status (Indicator/Status)
--- @components: Hpf, Exp, Meter, LoopMeter, OutGain, TestGain, Player or Pink (embedded)
+--   Calibrate (with a "this will be a bit loud" prompt): 1 kHz tone, checks the level at the mic against the
+--   noise floor and tells the tech to raise or lower Test Output Gain, or "Gain set within threshold".
+--   Launch Test (after a good calibration), per pass:
+--     1. a 3 s log sine sweep 100 Hz - 5 kHz; a band-pass on the mic follows it -> response curve
+--        (passes alternate up and down so meter lag cancels out)
+--     2. a tone at each octave 125 Hz - 4 kHz, cut off hard -> reverb time (RT60) per band
+--   Results: RT60 per band, speech RT60 (500 Hz - 2 kHz), grade, up to 4 problem frequencies.
+--   Mic: Mic In -> High-Pass -> Parametric EQ (cuts at the problem frequencies) -> Expander (tail between
+--   words, threshold below the live speech level) -> Output Gain -> Mic Out. Bypass = all three flat.
+--   Lua cannot read audio samples, so all analysis is done with meters on embedded filters.
+-- @controls: Reduction (Text); Bypass (Button/Toggle); Calibrate (Button/Trigger); PromptText (Indicator/Text);
+--   PromptYes (Button/Trigger); PromptCancel (Button/Trigger); GainCheck (Indicator/Text); GainOk (Indicator/Led);
+--   LaunchTest (Button/Trigger); Cancel (Button/Trigger); Measuring (Indicator/Led); TestLevel (Knob);
+--   Passes (Knob); MuteMicWhileMeasuring (Button/Toggle); Grade (Indicator/Text); RT60 (Knob);
+--   BandRT (Knob, count 6); Problems (Indicator/Text); NoiseFloor (Knob); MeterLimit (Knob); SpeechLevel (Knob);
+--   MicLevel (Indicator/Meter); Applied (Indicator/Text); AnalysisData (Text); Status (Indicator/Status)
+-- @components: Hpf, Peq, Exp, Meter, Abp, AMeter, LoopMeter, OutGain, TestGain, Sine (embedded)
 
 PluginInfo = {
-  Name = "Vivo~Dereverb v1.1.0.0",
-  Version = "1.1.0.0",
+  Name = "Vivo~Dereverb v2.0.0.0",
+  Version = "2.0.0.0",
   Id = "cd00b8ff-eb70-447f-bf7e-aa343c048724",
   Author = "Pierce Mims (Vivo Technologies)",
   Manufacturer = "Vivo Technologies",
-  Description = "Measures room RT60 with a test signal and reduces the reverb tail on a mic (None/Low/Med/High)",
+  Description = "Sine-test room tuning for a mic: reverberant frequencies, RT60, room grade, EQ + reverb tail reduction",
   ShowDebug = true,
 }
 
 --*** Constants (design time and runtime) ***
-SignalFile = "Audio File"
-SignalPink = "Pink Noise"
-ReductionNames = {"None", "Low", "Med", "High"}
+ReductionNames = {"Low", "Medium", "High"}
+Bands = {125, 250, 500, 1000, 2000, 4000}
+BandLabels = {"125", "250", "500", "1k", "2k", "4k"}
+EqBands = 4
 
 function GetColor(props)
   return {38, 70, 83}
@@ -43,7 +47,6 @@ end
 
 function GetProperties()
   return {
-    {Name = "Test Signal", Type = "enum", Choices = {SignalFile, SignalPink}, Value = SignalFile},
     {Name = "Debug Print", Type = "boolean", Value = false},
   }
 end
@@ -57,152 +60,182 @@ function GetPins(props)
 end
 
 function GetComponents(props)
-  local comps = {
+  return {
     {Name = "Hpf", Type = "filter_highpass", Properties = {max_slope = 12, multi_channel_type = 1, response_panel_enabled = false}},
+    {Name = "Peq", Type = "equalizer_parametric", Properties = {n_bands = EqBands, bandwidth_q_factor = 0, multi_channel_type = 1, response_panel_enabled = false}},
     {Name = "Exp", Type = "expander", Properties = {b_has_sidechain = false, detector_time = 0.005, bypass_mode = 0, multi_channel_type = 1}},
     {Name = "Meter", Type = "meter2", Properties = {meter_type = 1, multi_channel_type = 1}},
+    {Name = "Abp", Type = "filter_bandpass", Properties = {multi_channel_type = 1}},
+    {Name = "AMeter", Type = "meter2", Properties = {meter_type = 1, multi_channel_type = 1}},
     {Name = "LoopMeter", Type = "meter2", Properties = {meter_type = 1, multi_channel_type = 1}},
     {Name = "OutGain", Type = "gain", Properties = {max_gain = 0, min_gain = -100, multi_channel_type = 1}},
     {Name = "TestGain", Type = "gain", Properties = {max_gain = 0, min_gain = -100, multi_channel_type = 1}},
+    {Name = "Sine", Type = "sine", Properties = {multi_channel_type = 1}},
   }
-  if props["Test Signal"].Value == SignalPink then
-    table.insert(comps, {Name = "Pink", Type = "pink", Properties = {multi_channel_type = 1}})
-  else
-    table.insert(comps, {Name = "Player", Type = "audio_file_player", Properties = {n_channels = 1, b_playlist = false}})
-  end
-  return comps
 end
 
 function GetWiring(props)
-  local wiring = {
-    {"Mic In", "Hpf Input"},
-    {"Hpf Output", "Exp Input", "Meter Input"},
+  return {
+    {"Mic In", "Hpf Input", "Abp Input"},
+    {"Hpf Output", "Peq Input"},
+    {"Peq Output", "Exp Input", "Meter Input"},
     {"Exp Output", "OutGain Input"},
     {"OutGain Output", "Mic Out"},
+    {"Abp Output", "AMeter Input"},
+    {"Sine Output", "TestGain Input"},
     {"TestGain Output", "Test Signal Out", "LoopMeter Input"},
   }
-  if props["Test Signal"].Value == SignalPink then
-    table.insert(wiring, {"Pink Output", "TestGain Input"})
-  else
-    table.insert(wiring, {"Player Track 1", "TestGain Input"})
-  end
-  return wiring
 end
 
 function GetControls(props)
-  local ctrls = {}
-  table.insert(ctrls, {Name = "Reduction", ControlType = "Text", PinStyle = "Both", UserPin = true})
-  table.insert(ctrls, {Name = "ReductionSelect", ControlType = "Button", ButtonType = "Toggle", Count = 4, PinStyle = "Both", UserPin = true})
-  table.insert(ctrls, {Name = "Measure", ControlType = "Button", ButtonType = "Trigger", PinStyle = "Input", UserPin = true})
-  table.insert(ctrls, {Name = "Cancel", ControlType = "Button", ButtonType = "Trigger", PinStyle = "Input", UserPin = true})
-  table.insert(ctrls, {Name = "Measuring", ControlType = "Indicator", IndicatorType = "Led", PinStyle = "Output", UserPin = true})
-  table.insert(ctrls, {Name = "RT60", ControlType = "Knob", ControlUnit = "Seconds", Min = 0, Max = 10, DefaultValue = 0, PinStyle = "Output", UserPin = true})
-  table.insert(ctrls, {Name = "MeterLimit", ControlType = "Knob", ControlUnit = "Seconds", Min = 0, Max = 10, DefaultValue = 0, PinStyle = "Output", UserPin = true})
-  table.insert(ctrls, {Name = "NoiseFloor", ControlType = "Knob", ControlUnit = "dB", Min = -100, Max = 20, DefaultValue = -100, PinStyle = "Output", UserPin = true})
-  table.insert(ctrls, {Name = "TestAtMic", ControlType = "Knob", ControlUnit = "dB", Min = -100, Max = 20, DefaultValue = -100, PinStyle = "Output", UserPin = true})
-  table.insert(ctrls, {Name = "SpeechLevel", ControlType = "Knob", ControlUnit = "dB", Min = -100, Max = 20, DefaultValue = -100, PinStyle = "Output", UserPin = true})
-  table.insert(ctrls, {Name = "MicLevel", ControlType = "Indicator", IndicatorType = "Meter", PinStyle = "Output", UserPin = true})
-  table.insert(ctrls, {Name = "TestFile", ControlType = "Text", PinStyle = "Both", UserPin = true})
-  table.insert(ctrls, {Name = "TestLevel", ControlType = "Knob", ControlUnit = "dB", Min = -60, Max = 0, DefaultValue = -20, PinStyle = "Both", UserPin = true})
-  table.insert(ctrls, {Name = "BurstTime", ControlType = "Knob", ControlUnit = "Seconds", Min = 1, Max = 10, DefaultValue = 3, PinStyle = "Both", UserPin = true})
-  table.insert(ctrls, {Name = "Averages", ControlType = "Knob", ControlUnit = "Integer", Min = 1, Max = 5, DefaultValue = 3, PinStyle = "Both", UserPin = true})
-  table.insert(ctrls, {Name = "MuteMicWhileMeasuring", ControlType = "Button", ButtonType = "Toggle", DefaultValue = 1, PinStyle = "Both", UserPin = true})
-  table.insert(ctrls, {Name = "Applied", ControlType = "Indicator", IndicatorType = "Text", PinStyle = "Output", UserPin = true})
-  table.insert(ctrls, {Name = "Status", ControlType = "Indicator", IndicatorType = "Status", PinStyle = "Output", UserPin = true})
-  return ctrls
+  local c = {}
+  local function Add(t)
+    t.UserPin = true
+    table.insert(c, t)
+  end
+  Add({Name = "Reduction", ControlType = "Text", PinStyle = "Both"})
+  Add({Name = "Bypass", ControlType = "Button", ButtonType = "Toggle", PinStyle = "Both"})
+  Add({Name = "Calibrate", ControlType = "Button", ButtonType = "Trigger", PinStyle = "Input"})
+  Add({Name = "PromptText", ControlType = "Indicator", IndicatorType = "Text", PinStyle = "Output"})
+  Add({Name = "PromptYes", ControlType = "Button", ButtonType = "Trigger", PinStyle = "Input"})
+  Add({Name = "PromptCancel", ControlType = "Button", ButtonType = "Trigger", PinStyle = "Input"})
+  Add({Name = "GainCheck", ControlType = "Indicator", IndicatorType = "Text", PinStyle = "Output"})
+  Add({Name = "GainOk", ControlType = "Indicator", IndicatorType = "Led", PinStyle = "Output"})
+  Add({Name = "LaunchTest", ControlType = "Button", ButtonType = "Trigger", PinStyle = "Input"})
+  Add({Name = "Cancel", ControlType = "Button", ButtonType = "Trigger", PinStyle = "Input"})
+  Add({Name = "Measuring", ControlType = "Indicator", IndicatorType = "Led", PinStyle = "Output"})
+  Add({Name = "TestLevel", ControlType = "Knob", ControlUnit = "dB", Min = -60, Max = 0, DefaultValue = -20, PinStyle = "Both"})
+  Add({Name = "Passes", ControlType = "Knob", ControlUnit = "Integer", Min = 1, Max = 3, DefaultValue = 2, PinStyle = "Both"})
+  Add({Name = "MuteMicWhileMeasuring", ControlType = "Button", ButtonType = "Toggle", DefaultValue = 1, PinStyle = "Both"})
+  Add({Name = "Grade", ControlType = "Indicator", IndicatorType = "Text", PinStyle = "Output"})
+  Add({Name = "RT60", ControlType = "Knob", ControlUnit = "Seconds", Min = 0, Max = 10, DefaultValue = 0, PinStyle = "Output"})
+  Add({Name = "BandRT", ControlType = "Knob", ControlUnit = "Seconds", Min = 0, Max = 10, DefaultValue = 0, Count = #Bands, PinStyle = "Output"})
+  Add({Name = "Problems", ControlType = "Indicator", IndicatorType = "Text", PinStyle = "Output"})
+  Add({Name = "NoiseFloor", ControlType = "Knob", ControlUnit = "dB", Min = -100, Max = 20, DefaultValue = -100, PinStyle = "Output"})
+  Add({Name = "MeterLimit", ControlType = "Knob", ControlUnit = "Seconds", Min = 0, Max = 10, DefaultValue = 0, PinStyle = "Output"})
+  Add({Name = "SpeechLevel", ControlType = "Knob", ControlUnit = "dB", Min = -100, Max = 20, DefaultValue = -100, PinStyle = "Output"})
+  Add({Name = "MicLevel", ControlType = "Indicator", IndicatorType = "Meter", PinStyle = "Output"})
+  Add({Name = "Applied", ControlType = "Indicator", IndicatorType = "Text", PinStyle = "Output"})
+  Add({Name = "AnalysisData", ControlType = "Text", PinStyle = "Output"})
+  Add({Name = "Status", ControlType = "Indicator", IndicatorType = "Status", PinStyle = "Output"})
+  return c
 end
 
 function GetControlLayout(props)
   local layout = {}
   local graphics = {}
+  local W = 460
   local function Label(text, x, y, w, h, size, bold, align)
     table.insert(graphics, {Type = "Label", Text = text, Position = {x, y}, Size = {w, h or 16}, FontSize = size or 10,
       IsBold = bold or false, HTextAlign = align or "Right", Color = {220, 225, 230}})
   end
-  local function Field(name, pretty, x, y, readOnly)
-    layout[name] = {PrettyName = pretty, Style = "Text", IsReadOnly = readOnly or false, Position = {x, y}, Size = {70, 18}}
+  local function Header(text, y)
+    table.insert(graphics, {Type = "Header", Text = text, Position = {10, y}, Size = {W - 20, 14}, FontSize = 10})
   end
-  table.insert(graphics, {Type = "GroupBox", Fill = {22, 26, 31}, StrokeWidth = 0, CornerRadius = 8, Position = {0, 0}, Size = {420, 420}})
-  Label("DEREVERB", 10, 6, 200, 20, 14, true, "Left")
-  Label("Vivo", 300, 8, 110, 16, 10, false, "Right")
-
-  -- reduction
-  Label("Reduction", 10, 34, 80)
-  for i = 1, 4 do
-    layout["ReductionSelect " .. i] = {PrettyName = "Reduction~" .. ReductionNames[i], Style = "Button", ButtonStyle = "Toggle",
-      Legend = ReductionNames[i], Position = {96 + (i - 1) * 62, 32}, Size = {58, 22}, Color = {0, 160, 120}}
+  local function Field(name, pretty, x, y, w, readOnly)
+    layout[name] = {PrettyName = pretty, Style = "Text", IsReadOnly = readOnly or false, Position = {x, y}, Size = {w or 64, 18}}
   end
-  layout["Reduction"] = {PrettyName = "Reduction~Setting", Style = "ComboBox", Position = {96, 60}, Size = {120, 18}}
-  Label("Speech", 220, 62, 50)
-  Field("SpeechLevel", "Reduction~Speech Level", 272, 60, true)
-  Label("Applied", 10, 86, 80)
-  layout["Applied"] = {PrettyName = "Reduction~Applied", Style = "Text", IsReadOnly = true, Position = {96, 84}, Size = {314, 36}, FontSize = 9, WordWrap = true}
-
-  -- measurement
-  table.insert(graphics, {Type = "Header", Text = "Room Measurement", Position = {10, 128}, Size = {400, 14}, FontSize = 10})
-  layout["Measure"] = {PrettyName = "Measure~Start", Style = "Button", ButtonStyle = "Trigger", Legend = "Measure", Position = {96, 148}, Size = {80, 24}}
-  layout["Cancel"] = {PrettyName = "Measure~Cancel", Style = "Button", ButtonStyle = "Trigger", Legend = "Cancel", Position = {182, 148}, Size = {70, 24}}
-  layout["Measuring"] = {PrettyName = "Measure~Measuring", Style = "Led", Position = {262, 152}, Size = {16, 16}, Color = {255, 160, 0}}
-  layout["MicLevel"] = {PrettyName = "Measure~Mic Level", Style = "Meter", MeterStyle = "Level", Position = {390, 148}, Size = {20, 140}}
-
-  Label("RT60", 10, 180, 80)
-  Field("RT60", "Measure~RT60", 96, 178, true)
-  Label("Meter Limit", 10, 202, 80)
-  Field("MeterLimit", "Measure~Meter Limit", 96, 200, true)
-  Label("Noise Floor", 10, 224, 80)
-  Field("NoiseFloor", "Measure~Noise Floor", 96, 222, true)
-  Label("Test At Mic", 10, 246, 80)
-  Field("TestAtMic", "Measure~Test Level At Mic", 96, 244, true)
-
-  Label("Test Level", 176, 180, 90)
-  Field("TestLevel", "Setup~Test Level", 272, 178)
-  Label("Burst Time", 176, 202, 90)
-  Field("BurstTime", "Setup~Burst Time", 272, 200)
-  Label("Averages", 176, 224, 90)
-  Field("Averages", "Setup~Averages", 272, 222)
-  Label("Mute Mic Out", 176, 246, 90)
-  layout["MuteMicWhileMeasuring"] = {PrettyName = "Setup~Mute Mic While Measuring", Style = "Button", ButtonStyle = "Toggle",
-    Legend = "While Measuring", Position = {272, 244}, Size = {110, 18}, Color = {200, 60, 60}}
-
-  if props["Test Signal"].Value == SignalPink then
-    Label("Test signal: built-in pink noise", 10, 274, 370, 16, 9, false, "Left")
-    layout["TestFile"] = {PrettyName = "Setup~Test File", Style = "None", Position = {96, 274}, Size = {10, 10}}
-  else
-    Label("Test File", 10, 274, 80)
-    layout["TestFile"] = {PrettyName = "Setup~Test File", Style = "Text", Position = {96, 272}, Size = {246, 18}}
+  local function Btn(name, pretty, legend, style, x, y, w, color)
+    layout[name] = {PrettyName = pretty, Style = "Button", ButtonStyle = style, Legend = legend, Position = {x, y},
+      Size = {w, 24}, Color = color}
   end
-  Label("Wire Test Signal Out through a crosspoint that is off by default.", 10, 294, 380, 14, 8, false, "Left")
+  table.insert(graphics, {Type = "GroupBox", Fill = {22, 26, 31}, StrokeWidth = 0, CornerRadius = 8, Position = {0, 0}, Size = {W, 560}})
+  Label("ROOM TUNING / DEREVERB", 10, 6, 300, 20, 14, true, "Left")
+  Label("Vivo", W - 120, 8, 110, 16, 10, false, "Right")
 
-  layout["Status"] = {PrettyName = "Status", Style = "Text", Position = {10, 316}, Size = {400, 94}, WordWrap = true}
+  -- processing
+  Header("Mic Processing", 32)
+  Label("Reduction", 10, 54, 76)
+  layout["Reduction"] = {PrettyName = "Processing~Reduction", Style = "ComboBox", Position = {92, 52}, Size = {120, 20}}
+  Btn("Bypass", "Processing~Bypass", "Bypass", "Toggle", 222, 50, 80, {200, 60, 60})
+  Label("Speech", 312, 54, 60)
+  Field("SpeechLevel", "Processing~Speech Level", 378, 52, 64, true)
+  layout["Applied"] = {PrettyName = "Processing~Applied", Style = "Text", IsReadOnly = true, Position = {10, 78}, Size = {W - 20, 44},
+    FontSize = 9, WordWrap = true}
+
+  -- test
+  Header("Room Test", 132)
+  Btn("Calibrate", "Test~Calibrate", "Calibrate", "Trigger", 10, 152, 90)
+  Btn("LaunchTest", "Test~Launch Test", "Launch Test", "Trigger", 106, 152, 100, {0, 160, 120})
+  Btn("Cancel", "Test~Cancel", "Cancel", "Trigger", 212, 152, 70)
+  layout["Measuring"] = {PrettyName = "Test~Measuring", Style = "Led", Position = {290, 156}, Size = {16, 16}, Color = {255, 160, 0}}
+  layout["MicLevel"] = {PrettyName = "Test~Mic Level", Style = "Meter", MeterStyle = "Level", Position = {W - 30, 152}, Size = {20, 150}}
+  -- prompt row (hidden until Calibrate is pressed)
+  layout["PromptText"] = {PrettyName = "Test~Prompt", Style = "Text", IsReadOnly = true, Position = {10, 182}, Size = {270, 36},
+    FontSize = 10, WordWrap = true, Color = {90, 60, 0}, TextColor = {255, 220, 120}}
+  Btn("PromptYes", "Test~Prompt Yes", "Yes", "Trigger", 286, 182, 60, {0, 160, 120})
+  Btn("PromptCancel", "Test~Prompt Cancel", "Cancel", "Trigger", 352, 182, 60)
+  Label("Gain check", 10, 228, 76)
+  layout["GainOk"] = {PrettyName = "Test~Gain OK", Style = "Led", Position = {92, 228}, Size = {16, 16}, Color = {0, 200, 0}}
+  layout["GainCheck"] = {PrettyName = "Test~Gain Check", Style = "Text", IsReadOnly = true, Position = {114, 226}, Size = {W - 154, 36},
+    FontSize = 9, WordWrap = true}
+  Label("Test Output Gain", 10, 270, 110)
+  Field("TestLevel", "Test~Test Output Gain", 126, 268)
+  Label("Passes", 196, 270, 50)
+  Field("Passes", "Test~Passes", 252, 268, 40)
+  Btn("MuteMicWhileMeasuring", "Test~Mute Mic While Measuring", "Mute Mic While Testing", "Toggle", 10, 294, 160, {200, 60, 60})
+
+  -- results
+  Header("Room Acoustics", 330)
+  Label("Grade", 10, 352, 76)
+  layout["Grade"] = {PrettyName = "Results~Grade", Style = "Text", IsReadOnly = true, Position = {92, 348}, Size = {130, 26},
+    FontSize = 14, IsBold = true, HTextAlign = "Center"}
+  Label("Speech RT60", 232, 352, 90)
+  Field("RT60", "Results~Speech RT60", 328, 350, 64, true)
+  for i = 1, #Bands do
+    local x = 10 + (i - 1) * 72
+    Label(BandLabels[i] .. " Hz", x, 382, 64, 14, 9, false, "Center")
+    Field("BandRT " .. i, "Results~RT60 " .. BandLabels[i] .. " Hz", x, 398, 64, true)
+  end
+  Label("Problem freqs", 10, 426, 90)
+  layout["Problems"] = {PrettyName = "Results~Problem Frequencies", Style = "Text", IsReadOnly = true, Position = {106, 424},
+    Size = {W - 116, 18}, FontSize = 9}
+  Label("Noise Floor", 10, 448, 90)
+  Field("NoiseFloor", "Results~Noise Floor", 106, 446, 64, true)
+  Label("Meter Limit", 180, 448, 90)
+  Field("MeterLimit", "Results~Meter Limit", 276, 446, 64, true)
+  layout["AnalysisData"] = {PrettyName = "Results~Analysis Data", Style = "None", Position = {W - 20, 446}, Size = {10, 10}}
+
+  layout["Status"] = {PrettyName = "Status", Style = "Text", Position = {10, 474}, Size = {W - 20, 76}, WordWrap = true}
   return layout, graphics
 end
 
 if Controls then
   --*** Config (a tech may change these) ***
-  FloorTime = 1.5          -- seconds of noise floor before the first burst
-  SteadyTime = 1.0         -- last seconds of each burst averaged for the steady level
-  DecayMax = 4.0           -- longest decay capture, seconds
-  GapTime = 0.6            -- quiet time between bursts
-  TickFast = 0.01          -- meter sample period while measuring
-  TickIdle = 0.1           -- meter sample period otherwise (level display, speech tracking)
-  MinHeadroom = 20         -- dB the test must sit above the noise floor
-  MeterMargin = 1.5        -- a room RT60 below MeterLimit x this is flagged as meter-limited
-  DefaultRT60 = 0.8        -- used before the first measurement
+  FloorTime = 0.6          -- seconds of noise floor per band
+  CalTone = 1000           -- calibration tone, Hz
+  CalTime = 2.5            -- calibration tone length
+  ToneTime = 1.0           -- each octave tone
+  SteadyTime = 0.5         -- last part of a tone averaged for the steady level
+  DecayMax = 2.5           -- longest decay capture per tone
+  GapTime = 0.25           -- quiet time after each decay
+  SweepTime = 3.0          -- one sweep
+  SweepLow = 100
+  SweepHigh = 5000
+  TickFast = 0.01
+  TickIdle = 0.1
+  HeadroomMin = 35         -- dB the calibration tone must sit above the band noise floor
+  HeadroomTarget = 45
+  HeadroomMax = 65
+  MicHot = -6              -- dBFS at the mic that counts as too hot
+  MeterMargin = 1.5        -- band RT60 below MeterLimit x this is meter-limited
+  GradeLimits = {{0.4, "Excellent"}, {0.6, "Good"}, {0.9, "Fair"}}   -- above the last = Poor
+  DefaultRT60 = 0.8
   DefaultFloor = -70
   DefaultSpeech = -35
-  SpeechWindow = 20        -- seconds of speech kept for the level estimate
-  SpeechGate = 15          -- dB over the noise floor that counts as speech
+  SpeechWindow = 20
+  SpeechGate = 15
   SpeechPercentile = 0.9
 
-  -- profiles: ratio, depth (dB), margin below speech (dB), high-pass (Hz), release = RT60 x k
+  -- per level: expander ratio / depth / margin below speech / release k, HPF, EQ cut scale
   Profiles = {
-    Low = {ratio = 1.5, range = 6, margin = 30, hpf = 70, releaseK = 0.5},
-    Med = {ratio = 2.5, range = 12, margin = 22, hpf = 90, releaseK = 0.35},
-    High = {ratio = 4, range = 20, margin = 15, hpf = 110, releaseK = 0.2},
+    Low = {ratio = 1.5, range = 6, margin = 30, releaseK = 0.5, hpf = 60, eqScale = 0.5},
+    Medium = {ratio = 2.5, range = 12, margin = 22, releaseK = 0.35, hpf = 80, eqScale = 1.0},
+    High = {ratio = 4, range = 20, margin = 15, releaseK = 0.2, hpf = 100, eqScale = 1.5},
   }
 
-  -- control names on the embedded blocks, tried in order. Check Tools > View Component Controls Info if
-  -- Status reports one missing or rejected, and fix the name here.
+  -- control names on the embedded blocks, tried in order (%d = EQ band). Check Tools > View Component Controls
+  -- Info if Status reports one missing or rejected, and fix it here.
   DspNames = {
     meter = {"rms.1", "rms", "meter.1", "meter", "level.1", "level"},
     threshold = {"threshold"},
@@ -216,24 +249,26 @@ if Controls then
     gain = {"gain"},
     mute = {"mute"},
     level = {"level"},
-    filename = {"filename"},
-    root = {"root"},
-    play = {"play"},
-    stop = {"stop"},
+    eqFreq = {"frequency.%d", "frequency %d", "band.%d.frequency"},
+    eqGain = {"gain.%d", "gain %d", "band.%d.gain"},
+    eqBw = {"bandwidth.%d", "bandwidth %d", "band.%d.bandwidth"},
+    eqBypass = {"bypass.%d", "bypass %d", "band.%d.bypass"},
   }
 
   --*** Objects and state ***
   DebugOn = Properties["Debug Print"].Value
-  SignalMode = Properties["Test Signal"].Value
   Tick = Timer.New()
-  Seq = nil            -- measurement state while measuring
-  Ctl = {}             -- resolved embedded controls, "Block.key" -> control (false = not found)
-  Missing = {}         -- "Block.key" -> true
-  Rejected = {}        -- "Block.key" -> true when a written value did not read back
-  Critical = {}        -- keys whose absence is a fault
-  Speech = {}          -- {t, db} samples above the speech gate
+  Seq = nil
+  Ctl = {}
+  Missing = {}
+  Rejected = {}
+  Critical = {}
+  Speech = {}
   SpeechNext = 0
-  IdleN = 0
+  CalOk = false
+  CalLevel = nil
+  MeterLimited = false
+  Analysis = {problems = {}}
 
   function Dbg(...)
     if DebugOn then
@@ -283,11 +318,15 @@ if Controls then
     return Percentile(list, 0.5)
   end
 
-  -- samples: {{t = seconds after cutoff, db = level}, ...}; steady: level before cutoff; floor: noise floor
+  function Log2(x)
+    return math.log(x, 2)
+  end
+
   -- returns rt60, method  or  nil, error, code ("quiet" | "range" | "fast" | "flat")
-  function FitRT60(samples, steady, floor)
-    if steady - floor < MinHeadroom then
-      return nil, string.format("Test only %.0f dB above the noise floor (need %d). Raise Test Level.", steady - floor, MinHeadroom), "quiet"
+  function FitRT60(samples, steady, floor, minHeadroom)
+    minHeadroom = minHeadroom or 20
+    if steady - floor < minHeadroom then
+      return nil, string.format("only %.0f dB above the noise floor", steady - floor), "quiet"
     end
     local top = steady - 5
     local bottom = steady - 25
@@ -297,7 +336,7 @@ if Controls then
       method = "T" .. math.floor(top - bottom + 0.5)
     end
     if top - bottom < 10 then
-      return nil, "Decay range too small. Raise Test Level or lower room noise.", "range"
+      return nil, "decay range too small", "range"
     end
     local xs, ys = {}, {}
     local started = false
@@ -314,7 +353,7 @@ if Controls then
       end
     end
     if #xs < 3 then
-      return nil, "Decay too fast to time (fewer than 3 samples)", "fast"
+      return nil, "decay too fast to time", "fast"
     end
     local n = #xs
     local sx, sy, sxx, sxy = 0, 0, 0, 0
@@ -326,16 +365,15 @@ if Controls then
     end
     local den = n * sxx - sx * sx
     if den == 0 then
-      return nil, "Decay samples all at one time", "fast"
+      return nil, "decay too fast to time", "fast"
     end
     local slope = (n * sxy - sx * sy) / den
     if slope >= -1 then
-      return nil, "No decay seen. Is the test signal reaching the room and the mic?", "flat"
+      return nil, "no decay seen", "flat"
     end
     return -60 / slope, method
   end
 
-  -- appends a sample only when the meter moved (controls update slower than the poll; repeats bias the fit)
   function AddSample(list, t, db)
     local last = list[#list]
     if last == nil or last.db ~= db then
@@ -343,23 +381,192 @@ if Controls then
     end
   end
 
-  -- settings for the DSP blocks from the reduction name, the measurement and the speech level
-  function ComputeSettings(name, rt60, floor, speech)
-    local p = Profiles[name]
-    if p == nil then
-      return {active = false, ratio = 1, range = 0, hpf = 20, threshold = -100, attack = 0.001, hold = 0.005, release = 0.1}
+  -- calibration verdict: ok, text, change in dB (+ raise / - lower)
+  function GainVerdict(headroom, micPeak, testLevel)
+    if micPeak ~= nil and micPeak > MicHot then
+      local d = math.ceil(micPeak - MicHot + 6)
+      return false, string.format("Too hot at the mic (%.0f dBFS): lower Test Output Gain by %d dB", micPeak, d), -d
+    end
+    if headroom < HeadroomMin then
+      local d = math.ceil(HeadroomTarget - headroom)
+      if testLevel + d > 0 then
+        return false, string.format("Too quiet even at full Test Output Gain: raise the amplifier/speaker level by about %d dB",
+          math.ceil(testLevel + d)), d
+      end
+      return false, string.format("Too quiet (%.0f dB over the noise): raise Test Output Gain by %d dB, to %d dB",
+        headroom, d, math.floor(testLevel + d + 0.5)), d
+    end
+    if headroom > HeadroomMax then
+      local d = math.floor(headroom - HeadroomTarget)
+      return false, string.format("Louder than needed (%.0f dB over the noise): lower Test Output Gain by %d dB, to %d dB",
+        headroom, d, math.floor(testLevel - d + 0.5)), -d
+    end
+    return true, string.format("Gain set within threshold (%.0f dB over the noise)", headroom), 0
+  end
+
+  function SweepFreq(t, dir)
+    local x = Clamp(t / SweepTime, 0, 1)
+    if dir == "down" then
+      x = 1 - x
+    end
+    return SweepLow * (SweepHigh / SweepLow) ^ x
+  end
+
+  -- response grid: 1/12 octave from SweepLow to SweepHigh
+  function GridSize()
+    return math.floor(12 * Log2(SweepHigh / SweepLow)) + 1
+  end
+
+  function GridFreq(k)
+    return SweepLow * 2 ^ ((k - 1) / 12)
+  end
+
+  function GridIndex(f)
+    return Clamp(math.floor(12 * Log2(f / SweepLow) + 0.5) + 1, 1, GridSize())
+  end
+
+  -- RT60 at any frequency, interpolated on a log scale between the bands
+  function RtAt(bandRt, f)
+    local x = Log2(f / Bands[1])
+    local i = math.floor(x) + 1
+    if i < 1 then
+      return bandRt[1]
+    end
+    if i >= #Bands then
+      return bandRt[#Bands]
+    end
+    local frac = x - (i - 1)
+    return bandRt[i] + (bandRt[i + 1] - bandRt[i]) * frac
+  end
+
+  function SpeechRt(bandRt)
+    return (bandRt[3] + bandRt[4] + bandRt[5]) / 3
+  end
+
+  function GradeFor(rt)
+    if not rt or rt <= 0 then
+      return "Not measured"
+    end
+    for _, g in ipairs(GradeLimits) do
+      if rt <= g[1] then
+        return g[2]
+      end
+    end
+    return "Poor"
+  end
+
+  -- response: {k = average dB}; bandRt: 6 values. Returns up to EqBands problems {f, excess, ratio, bw}
+  function FindProblems(response, bandRt)
+    local n = GridSize()
+    local rts = {}
+    for i, v in ipairs(bandRt) do
+      rts[i] = v
+    end
+    local medRt = Median(rts)
+    if not medRt or medRt <= 0 then
+      return {}
+    end
+    local smooth = {}
+    for k = 1, n do
+      local sum, cnt = 0, 0
+      for j = k - 6, k + 6 do
+        if response[j] then
+          sum = sum + response[j]
+          cnt = cnt + 1
+        end
+      end
+      smooth[k] = cnt > 0 and sum / cnt or nil
+    end
+    local cands = {}
+    for k = 2, n - 1 do
+      local r = response[k]
+      if r and smooth[k] and response[k - 1] and response[k + 1] and r >= response[k - 1] and r >= response[k + 1] then
+        local excess = r - smooth[k]
+        if excess >= 3 then
+          local f = GridFreq(k)
+          local ratio = RtAt(bandRt, f) / medRt
+          cands[#cands + 1] = {f = f, excess = excess, ratio = ratio, bw = 0.33, score = excess + 6 * math.max(0, ratio - 1)}
+        end
+      end
+    end
+    for i, fc in ipairs(Bands) do
+      local ratio = bandRt[i] / medRt
+      if ratio >= 1.25 then
+        local near = false
+        for _, c in ipairs(cands) do
+          if math.abs(Log2(c.f / fc)) < 0.5 then
+            near = true
+          end
+        end
+        if not near then
+          cands[#cands + 1] = {f = fc, excess = 0, ratio = ratio, bw = 1.0, score = 6 * (ratio - 1)}
+        end
+      end
+    end
+    table.sort(cands, function(a, b) return a.score > b.score end)
+    local out = {}
+    for _, c in ipairs(cands) do
+      local ok = true
+      for _, o in ipairs(out) do
+        if math.abs(Log2(c.f / o.f)) < 0.33 then
+          ok = false
+        end
+      end
+      if ok and #out < EqBands then
+        out[#out + 1] = c
+      end
+    end
+    table.sort(out, function(a, b) return a.f < b.f end)
+    return out
+  end
+
+  function CutFor(p, scale)
+    local base = Clamp(p.excess * 0.7 + 6 * math.max(0, p.ratio - 1), 2, 8)
+    return Clamp(base * scale, 1, 12)
+  end
+
+  function EncodeProblems(list)
+    local t = {}
+    for _, p in ipairs(list) do
+      t[#t + 1] = string.format("%.1f,%.2f,%.3f,%.2f", p.f, p.excess, p.ratio, p.bw)
+    end
+    return table.concat(t, ";")
+  end
+
+  function DecodeProblems(s)
+    local out = {}
+    for item in (s or ""):gmatch("[^;]+") do
+      local f, e, r, b = item:match("^([%d.]+),([%-%d.]+),([%d.]+),([%d.]+)$")
+      if f then
+        out[#out + 1] = {f = tonumber(f), excess = tonumber(e), ratio = tonumber(r), bw = tonumber(b)}
+      end
+    end
+    return out
+  end
+
+  function FreqText(f)
+    if f >= 1000 then
+      return string.format("%.1f kHz", f / 1000):gsub("%.0 kHz", " kHz")
+    end
+    return string.format("%d Hz", math.floor(f + 0.5))
+  end
+
+  -- settings for the DSP blocks
+  function ComputeSettings(name, bypass, rt60, floor, speech, problems)
+    local p = Profiles[name] or Profiles.Medium
+    if bypass then
+      return {active = false, ratio = 1, range = 0, hpf = 20, threshold = -100, attack = 0.001, hold = 0.005, release = 0.1, eq = {}}
     end
     rt60 = (rt60 and rt60 > 0) and rt60 or DefaultRT60
     floor = (floor and floor > -100) and floor or DefaultFloor
     speech = (speech and speech > -100) and speech or DefaultSpeech
     local liveness = Clamp(rt60 / 0.6, 0.75, 2)
-    local hpf = p.hpf
-    if rt60 > 1.2 then
-      hpf = hpf + 20
-    end
-    -- below speech by the margin, never closer than 6 dB to the floor or to speech itself
     local threshold = math.max(speech - p.margin, floor + 6)
     threshold = Clamp(math.min(threshold, speech - 6), -90, 0)
+    local eq = {}
+    for i, pr in ipairs(problems or {}) do
+      eq[i] = {f = pr.f, gain = -CutFor(pr, p.eqScale), bw = pr.bw}
+    end
     return {
       active = true,
       ratio = p.ratio,
@@ -368,23 +575,29 @@ if Controls then
       attack = 0.001,
       hold = Clamp(rt60 * 0.05, 0.005, 0.05),
       release = Clamp(rt60 * p.releaseK, 0.02, 0.5),
-      hpf = hpf,
+      hpf = p.hpf,
+      eq = eq,
     }
   end
 
   function DescribeSettings(s)
     if not s.active then
-      return "Off: mic passes flat"
+      return "Bypassed: mic passes flat"
     end
-    return string.format("HPF %d Hz, expander %.0f dB / %.1f:1 / %.0f dB deep, release %d ms",
-      math.floor(s.hpf + 0.5), s.threshold, s.ratio, s.range, math.floor(s.release * 1000 + 0.5))
+    local eq = {}
+    for _, e in ipairs(s.eq) do
+      eq[#eq + 1] = string.format("%s %.0f dB", FreqText(e.f), e.gain)
+    end
+    return string.format("HPF %d Hz | EQ %s | expander %.0f dB, %.1f:1, %.0f dB deep, release %d ms",
+      math.floor(s.hpf + 0.5), #eq > 0 and table.concat(eq, ", ") or "flat (no test yet)", s.threshold, s.ratio, s.range,
+      math.floor(s.release * 1000 + 0.5))
   end
 
   --*** Embedded block access ***
-  -- embedded blocks are runtime globals (Hpf, Exp, Meter...); Designer 10.5 also exposes Controls["Hpf.frequency"]
-  function FindCtl(block, key)
+  function FindCtl(block, key, idx)
     local obj = _G[block]
-    for _, name in ipairs(DspNames[key] or {key}) do
+    for _, pattern in ipairs(DspNames[key] or {key}) do
+      local name = idx and string.format(pattern, idx) or pattern
       if obj ~= nil then
         local ok, c = pcall(function() return obj[name] end)
         if ok and c ~= nil then
@@ -399,18 +612,17 @@ if Controls then
     return nil
   end
 
-  -- resolved once, cached (the meter is read 100 times a second while measuring)
-  function GetCtl(block, key)
-    local id = block .. "." .. key
+  function GetCtl(block, key, idx)
+    local id = block .. "." .. key .. (idx and ("." .. idx) or "")
     if Ctl[id] == nil then
-      Ctl[id] = FindCtl(block, key) or false
+      Ctl[id] = FindCtl(block, key, idx) or false
     end
     return Ctl[id] or nil
   end
 
-  function SetDsp(block, key, value)
-    local id = block .. "." .. key
-    local c = GetCtl(block, key)
+  function SetDsp(block, key, value, idx)
+    local id = block .. "." .. key .. (idx and ("." .. idx) or "")
+    local c = GetCtl(block, key, idx)
     if c == nil then
       Missing[id] = true
       return false
@@ -437,20 +649,13 @@ if Controls then
     return c.Value
   end
 
-  -- checks every control the plugin needs, once at start
   function ProbeControls()
     local need = {
       {"Hpf", "frequency"}, {"Exp", "threshold"}, {"Exp", "ratio"}, {"Exp", "attack"}, {"Exp", "hold"},
-      {"Exp", "release"}, {"Exp", "range"}, {"Meter", "meter", true}, {"LoopMeter", "meter"},
-      {"OutGain", "mute"}, {"TestGain", "gain"}, {"TestGain", "mute", true},
+      {"Exp", "release"}, {"Exp", "range"}, {"Meter", "meter"}, {"AMeter", "meter", true}, {"LoopMeter", "meter"},
+      {"Abp", "frequency", true}, {"OutGain", "mute"}, {"TestGain", "gain", true}, {"TestGain", "mute", true},
+      {"Sine", "frequency", true},
     }
-    if SignalMode == SignalPink then
-      table.insert(need, {"Pink", "level"})
-    else
-      table.insert(need, {"Player", "filename", true})
-      table.insert(need, {"Player", "play", true})
-      table.insert(need, {"Player", "stop"})
-    end
     for _, n in ipairs(need) do
       local id = n[1] .. "." .. n[2]
       if GetCtl(n[1], n[2]) == nil then
@@ -458,6 +663,13 @@ if Controls then
       end
       if n[3] then
         Critical[id] = true
+      end
+    end
+    for i = 1, EqBands do
+      for _, key in ipairs({"eqFreq", "eqGain", "eqBw"}) do
+        if GetCtl("Peq", key, i) == nil then
+          Missing["Peq." .. key .. "." .. i] = true
+        end
       end
     end
   end
@@ -472,7 +684,6 @@ if Controls then
   end
 
   --*** Status ***
-  -- Missing and rejected controls stay in Status until fixed, whatever else is reported.
   StatusCode = 0
   function SetStatus(code, text)
     local problems = {}
@@ -500,7 +711,26 @@ if Controls then
     Dbg("Status " .. code .. ": " .. text)
   end
 
-  --*** Reduction ***
+  --*** Prompt ***
+  function ShowPrompt(text, onYes)
+    PromptAction = onYes
+    Controls.PromptText.String = text
+    for _, n in ipairs({"PromptText", "PromptYes", "PromptCancel"}) do
+      Controls[n].IsInvisible = false
+      Controls[n].IsDisabled = false
+    end
+  end
+
+  function HidePrompt()
+    PromptAction = nil
+    Controls.PromptText.String = ""
+    for _, n in ipairs({"PromptText", "PromptYes", "PromptCancel"}) do
+      Controls[n].IsInvisible = true
+      Controls[n].IsDisabled = true
+    end
+  end
+
+  --*** Processing ***
   function CurrentReduction()
     local s = Controls.Reduction.String
     for _, n in ipairs(ReductionNames) do
@@ -508,36 +738,42 @@ if Controls then
         return n
       end
     end
-    return "None"
-  end
-
-  function ShowReduction(name)
-    Controls.Reduction.String = name
-    for i = 1, 4 do
-      Controls.ReductionSelect[i].Boolean = (ReductionNames[i] == name)
-    end
+    return "Medium"
   end
 
   function SpeechRef()
     if Controls.SpeechLevel.Value > -100 then
       return Controls.SpeechLevel.Value
     end
-    if Controls.TestAtMic.Value > -100 then
-      return Controls.TestAtMic.Value - 10
-    end
     return nil
   end
 
-  -- quiet = true: do not touch Status (speech tracking updates)
-  function ApplyReduction(quiet)
+  function ApplyProcessing(quiet)
     local name = CurrentReduction()
-    ShowReduction(name)
+    Controls.Reduction.String = name
+    local bypass = Controls.Bypass.Boolean
     local rt = Controls.RT60.Value
-    local s = ComputeSettings(name, rt, Controls.NoiseFloor.Value, SpeechRef())
+    local s = ComputeSettings(name, bypass, rt, Controls.NoiseFloor.Value, SpeechRef(), Analysis.problems)
     AppliedSettings = s
     SetDsp("Hpf", "frequency", s.hpf)
     if GetCtl("Hpf", "bypass") then
       SetDsp("Hpf", "bypass", not s.active)
+    end
+    for i = 1, EqBands do
+      local e = s.eq[i]
+      if e then
+        SetDsp("Peq", "eqFreq", e.f, i)
+        SetDsp("Peq", "eqBw", e.bw, i)
+        SetDsp("Peq", "eqGain", e.gain, i)
+      else
+        SetDsp("Peq", "eqGain", 0, i)
+      end
+      if GetCtl("Peq", "eqBypass", i) then
+        SetDsp("Peq", "eqBypass", e == nil, i)
+      end
+    end
+    if GetCtl("Peq", "bypass") then
+      SetDsp("Peq", "bypass", not s.active)
     end
     SetDsp("Exp", "threshold", s.threshold)
     SetDsp("Exp", "ratio", s.ratio)
@@ -548,16 +784,18 @@ if Controls then
     if GetCtl("Exp", "bypass") then
       SetDsp("Exp", "bypass", not s.active)
     end
-    Controls.Applied.String = name .. ": " .. DescribeSettings(s)
+    Controls.Applied.String = (bypass and "Bypass" or name) .. ": " .. DescribeSettings(s)
     if quiet or Seq then
       return
     end
-    if s.active and rt <= 0 then
-      SetStatus(1, name .. " on default room values. Press Measure for this room.")
-    elseif s.active and MeterLimited then
-      SetStatus(1, string.format("%s. RT60 %.2f s is an upper bound (room near the meter's limit)", name, rt))
+    if bypass then
+      SetStatus(0, "Bypassed")
+    elseif rt <= 0 then
+      SetStatus(1, name .. " on default room values. Run Calibrate, then Launch Test.")
+    elseif MeterLimited then
+      SetStatus(1, string.format("%s. Room is faster than the meter can time; RT60 values are upper bounds.", name))
     else
-      SetStatus(0, string.format("%s. RT60 %.2f s", name, rt))
+      SetStatus(0, string.format("%s. Room %s, speech RT60 %.2f s", name, Controls.Grade.String, rt))
     end
   end
 
@@ -587,212 +825,299 @@ if Controls then
     local new = old > -100 and (old + 0.3 * (p - old)) or p
     Controls.SpeechLevel.Value = Clamp(new, -99, 20)
     local before = AppliedSettings and AppliedSettings.threshold or -100
-    local after = ComputeSettings(CurrentReduction(), Controls.RT60.Value, Controls.NoiseFloor.Value, SpeechRef()).threshold
+    local after = ComputeSettings(CurrentReduction(), Controls.Bypass.Boolean, Controls.RT60.Value, Controls.NoiseFloor.Value,
+      SpeechRef(), Analysis.problems).threshold
     if math.abs(after - before) >= 1 then
-      ApplyReduction(true)
+      ApplyProcessing(true)
     end
   end
 
-  --*** Test signal and mic mute ***
-  -- off: mute the test gain first (instant cut), then stop the source
-  function TestSignal(on)
-    if not on then
-      local ok = SetDsp("TestGain", "mute", true)
-      if SignalMode == SignalPink then
-        if GetCtl("Pink", "mute") then
-          SetDsp("Pink", "mute", true)
-        end
-      else
-        local stop = GetCtl("Player", "stop")
-        if stop then
-          stop:Trigger()
-        end
-      end
-      return ok
-    end
+  --*** Test signal ***
+  function ToneFreq(f)
+    SetDsp("Sine", "frequency", f)
+    SetDsp("Abp", "frequency", f)
+  end
+
+  function TestOn()
     if GetCtl("TestGain", "mute") == nil then
       return false, "Test signal mute not found: will not play"
     end
-    if SignalMode == SignalPink then
-      SetDsp("Pink", "level", 0)
-      if GetCtl("Pink", "mute") then
-        SetDsp("Pink", "mute", false)
-      end
-    else
-      local file = Controls.TestFile.String:match("^%s*(.-)%s*$")
-      if file == "" then
-        return false, "Set Test File (a media file under Audio/)"
-      end
-      local fn = GetCtl("Player", "filename")
-      local play = GetCtl("Player", "play")
-      if fn == nil or play == nil then
-        return false, "Test player controls not found"
-      end
-      local root = GetCtl("Player", "root")
-      if root then
-        root.String = "Audio/"
-      end
-      fn.String = file
-      play:Trigger()
+    if GetCtl("Sine", "level") then
+      SetDsp("Sine", "level", 0)
+    end
+    if GetCtl("Sine", "mute") then
+      SetDsp("Sine", "mute", false)
     end
     SetDsp("TestGain", "gain", Controls.TestLevel.Value)
     SetDsp("TestGain", "mute", false)
     return true
   end
 
-  function MuteMicOut(on)
-    SetDsp("OutGain", "mute", on)
+  function TestOff()
+    SetDsp("TestGain", "mute", true)
+    if GetCtl("Sine", "mute") then
+      SetDsp("Sine", "mute", true)
+    end
   end
 
-  --*** Measurement sequence ***
-  function StartMeasure()
+  --*** Sequencer ***
+  -- a run is a list of steps: {kind = "floor" | "cal" | "sweep" | "tone", f, band, dir}
+  function StartRun(kind, steps)
     if Seq then
       return
     end
-    if ReadMeter("Meter") == nil then
-      SetStatus(2, "Mic meter not found on the embedded Level Meter. Measure is off.")
+    if ReadMeter("AMeter") == nil then
+      SetStatus(2, "Analysis meter not found on the embedded Level Meter. Testing is off.")
       return
     end
-    Seq = {state = "floor", t0 = Timer.Now(), floorList = {}, loopFloorList = {}, results = {}, limits = {},
-      errors = {}, run = 0, runs = math.floor(Clamp(Controls.Averages.Value, 1, 5))}
-    TestSignal(false)
+    Seq = {kind = kind, steps = steps, i = 0, bandFloor = {}, bandRt = {}, limits = {}, errors = {}, resp = {}, respN = {},
+      micPeak = -200}
+    for b = 1, #Bands do
+      Seq.bandRt[b] = {}
+    end
+    TestOff()
     if Controls.MuteMicWhileMeasuring.Boolean then
-      MuteMicOut(true)
+      SetDsp("OutGain", "mute", true)
     end
     Controls.Measuring.Boolean = true
     Tick:Start(TickFast)
-    SetStatus(0, "Measuring noise floor - keep the room quiet")
+    NextStep()
   end
 
-  -- ok: true / false; text: Status text. A failed measure keeps the old values (code 1, processing still works).
-  function EndMeasure(ok, text)
-    TestSignal(false)
-    MuteMicOut(false)
-    Controls.Measuring.Boolean = false
-    local s = Seq
-    Seq = nil
-    Tick:Start(TickIdle)
-    if ok then
-      local rt = Median(s.results)
-      local limit = #s.limits > 0 and Median(s.limits) or 0
-      Controls.RT60.Value = rt
-      Controls.MeterLimit.Value = limit
-      Controls.NoiseFloor.Value = s.floor
-      MeterLimited = limit > 0 and rt < limit * MeterMargin
-      if Controls.SpeechLevel.Value <= -100 then
-        Controls.SpeechLevel.Value = Clamp((Controls.TestAtMic.Value or -100) - 10, -100, 20)
-      end
-      ApplyReduction(true)
-      if MeterLimited then
-        SetStatus(1, string.format("RT60 %.2f s is an upper bound: the meter itself decays in %.2f s. Room is faster than it can time.", rt, limit))
-      else
-        SetStatus(0, text)
-      end
-    else
-      ApplyReduction(true)
-      SetStatus(1, text .. " (previous settings kept)")
-    end
-  end
-
-  function StartBurst()
-    Seq.run = Seq.run + 1
-    Seq.state = "excite"
-    Seq.t0 = Timer.Now()
-    Seq.burst = Clamp(Controls.BurstTime.Value, 1, 10)
-    Seq.steadyList = {}
-    Seq.loopSteadyList = {}
-    local ok, err = TestSignal(true)
-    if not ok then
-      EndMeasure(false, "Measure failed: " .. (err or "test signal controls not found"))
+  function NextStep()
+    Seq.i = Seq.i + 1
+    local st = Seq.steps[Seq.i]
+    if st == nil then
+      FinishRun()
       return
     end
-    SetStatus(0, string.format("Measuring: burst %d of %d", Seq.run, Seq.runs))
+    Seq.st = st
+    Seq.t0 = Timer.Now()
+    Seq.phase = "start"
+    Seq.list = {}
+    Seq.loopList = {}
+    if st.kind == "floor" then
+      TestOff()
+      ToneFreq(st.f)
+      SetStatus(0, string.format("Measuring noise at %s - keep the room quiet", FreqText(st.f)))
+    elseif st.kind == "cal" or st.kind == "tone" then
+      ToneFreq(st.f)
+      local ok, err = TestOn()
+      if not ok then
+        EndRun(false, err)
+        return
+      end
+      Seq.phase = "excite"
+      if st.kind == "cal" then
+        SetStatus(0, "Calibrating: 1 kHz tone")
+      else
+        SetStatus(0, string.format("Testing: pass %d, %s tone", st.pass, FreqText(st.f)))
+      end
+    elseif st.kind == "sweep" then
+      ToneFreq(SweepFreq(0, st.dir))
+      local ok, err = TestOn()
+      if not ok then
+        EndRun(false, err)
+        return
+      end
+      SetStatus(0, string.format("Testing: pass %d, sweep %s", st.pass, st.dir))
+    end
+  end
+
+  function StepTick(db, adb, ldb)
+    local st = Seq.st
+    local now = Timer.Now()
+    local el = now - Seq.t0
+    if db and db > Seq.micPeak and Seq.phase == "excite" then
+      Seq.micPeak = db
+    end
+    if st.kind == "floor" then
+      if el >= 0.15 then
+        Seq.list[#Seq.list + 1] = adb
+      end
+      if el >= FloorTime then
+        Seq.bandFloor[st.f] = Median(Seq.list)
+        if db then
+          Seq.broadFloor = Seq.broadFloor or {}
+          Seq.broadFloor[#Seq.broadFloor + 1] = db
+        end
+        NextStep()
+      end
+    elseif st.kind == "sweep" then
+      if el >= SweepTime then
+        TestOff()
+        NextStep()
+        return
+      end
+      local f = SweepFreq(el, st.dir)
+      ToneFreq(f)
+      local k = GridIndex(f)
+      Seq.resp[k] = (Seq.resp[k] or 0) + adb
+      Seq.respN[k] = (Seq.respN[k] or 0) + 1
+    elseif st.kind == "cal" then
+      Seq.phase = "excite"
+      if el >= CalTime - 1.0 then
+        Seq.list[#Seq.list + 1] = adb
+      end
+      if el >= CalTime then
+        Seq.calLevel = MeanDb(Seq.list)
+        TestOff()
+        NextStep()
+      end
+    elseif st.kind == "tone" then
+      if Seq.phase == "excite" then
+        if el >= ToneTime - SteadyTime then
+          Seq.list[#Seq.list + 1] = adb
+          if ldb then
+            Seq.loopList[#Seq.loopList + 1] = ldb
+          end
+        end
+        if el >= ToneTime then
+          Seq.steady = MeanDb(Seq.list)
+          Seq.loopSteady = MeanDb(Seq.loopList)
+          TestOff()
+          Seq.phase = "decay"
+          Seq.t0 = now
+          Seq.decay = {}
+          Seq.loopDecay = {}
+        end
+      elseif Seq.phase == "decay" then
+        AddSample(Seq.decay, el, adb)
+        if ldb then
+          AddSample(Seq.loopDecay, el, ldb)
+        end
+        local floor = Seq.bandFloor[st.f] or DefaultFloor
+        if el >= DecayMax or (el > 0.1 and adb <= floor + 3) then
+          local rt, info = FitRT60(Seq.decay, Seq.steady or -100, floor)
+          if rt then
+            table.insert(Seq.bandRt[st.band], rt)
+            Dbg(string.format("Pass %d %s: RT60 %.2f s (%s)", st.pass, FreqText(st.f), rt, info))
+          else
+            Seq.errors[#Seq.errors + 1] = FreqText(st.f) .. ": " .. info
+          end
+          if Seq.loopSteady then
+            local lim, _, code = FitRT60(Seq.loopDecay, Seq.loopSteady, Seq.loopSteady - 60)
+            if lim then
+              Seq.limits[#Seq.limits + 1] = lim
+            elseif code == "fast" then
+              Seq.limits[#Seq.limits + 1] = 0
+            end
+          end
+          Seq.phase = "gap"
+          Seq.t0 = now
+        end
+      elseif Seq.phase == "gap" and el >= GapTime then
+        NextStep()
+      end
+    end
+  end
+
+  function EndRun(ok, text)
+    TestOff()
+    SetDsp("OutGain", "mute", false)
+    Controls.Measuring.Boolean = false
+    Seq = nil
+    Tick:Start(TickIdle)
+    ApplyProcessing(true)
+    if ok then
+      SetStatus(0, text)
+    else
+      SetStatus(1, text .. " (previous results kept)")
+    end
   end
 
   function FinishRun()
-    local rt, info = FitRT60(Seq.decay, Seq.steady or -100, Seq.floor)
-    if rt then
-      Seq.results[#Seq.results + 1] = rt
-      Dbg(string.format("Run %d: RT60 %.2f s (%s)", Seq.run, rt, info))
-    else
-      Seq.errors[#Seq.errors + 1] = info
-      Dbg("Run " .. Seq.run .. " failed: " .. info)
-    end
-    if Seq.loopSteady then
-      local lim, _, code = FitRT60(Seq.loopDecay, Seq.loopSteady, math.min(Seq.loopFloor or -100, Seq.loopSteady - 40))
-      if lim then
-        Seq.limits[#Seq.limits + 1] = lim
-      elseif code == "fast" then
-        Seq.limits[#Seq.limits + 1] = 0
+    local s = Seq
+    if s.kind == "cal" then
+      local floor = s.bandFloor[CalTone] or DefaultFloor
+      local headroom = (s.calLevel or -100) - floor
+      local ok, text = GainVerdict(headroom, s.micPeak > -200 and s.micPeak or nil, Controls.TestLevel.Value)
+      CalOk = ok
+      CalLevel = Controls.TestLevel.Value
+      Controls.GainCheck.String = text
+      Controls.GainOk.Boolean = ok
+      if s.broadFloor then
+        Controls.NoiseFloor.Value = Clamp(Median(s.broadFloor), -100, 20)
       end
+      if ok then
+        EndRun(true, "Calibration done: " .. text .. ". Press Launch Test.")
+      else
+        EndRun(false, "Calibration: " .. text .. ", then Calibrate again")
+      end
+      return
+    end
+    -- full test
+    local bandRt = {}
+    local missing = {}
+    for b = 1, #Bands do
+      bandRt[b] = Median(s.bandRt[b])
+      if bandRt[b] == nil then
+        missing[#missing + 1] = BandLabels[b]
+      end
+    end
+    if #missing > 0 then
+      EndRun(false, "Test failed at " .. table.concat(missing, ", ") .. " Hz: " .. (s.errors[1] or "no decay")
+        .. ". Raise Test Output Gain or lower room noise.")
+      return
+    end
+    local response = {}
+    for k, sum in pairs(s.resp) do
+      response[k] = sum / s.respN[k]
+    end
+    local problems = FindProblems(response, bandRt)
+    local speechRt = SpeechRt(bandRt)
+    local limit = #s.limits > 0 and Median(s.limits) or 0
+    for b = 1, #Bands do
+      Controls.BandRT[b].Value = bandRt[b]
+    end
+    Controls.RT60.Value = speechRt
+    Controls.MeterLimit.Value = limit
+    if s.broadFloor then
+      Controls.NoiseFloor.Value = Clamp(Median(s.broadFloor), -100, 20)
+    end
+    MeterLimited = limit > 0 and speechRt < limit * MeterMargin
+    local grade = GradeFor(speechRt)
+    Controls.Grade.String = grade
+    Analysis.problems = problems
+    Controls.AnalysisData.String = EncodeProblems(problems)
+    local names = {}
+    for _, p in ipairs(problems) do
+      names[#names + 1] = FreqText(p.f)
+    end
+    Controls.Problems.String = #names > 0 and table.concat(names, ", ") or "None found"
+    EndRun(true, string.format("Test done: room %s, speech RT60 %.2f s, %d problem frequencies", grade, speechRt, #problems))
+    if MeterLimited then
+      SetStatus(1, string.format("Room %s, speech RT60 %.2f s is an upper bound: the meter itself decays in %.2f s", grade,
+        speechRt, limit))
     end
   end
 
-  function SeqStep(db, loopDb)
-    local now = Timer.Now()
-    local el = now - Seq.t0
-    if Seq.state == "floor" then
-      Seq.floorList[#Seq.floorList + 1] = db
-      if loopDb then
-        Seq.loopFloorList[#Seq.loopFloorList + 1] = loopDb
-      end
-      if el >= FloorTime then
-        Seq.floor = Median(Seq.floorList)
-        Seq.loopFloor = Median(Seq.loopFloorList)
-        StartBurst()
-      end
-    elseif Seq.state == "excite" then
-      if el >= Seq.burst - SteadyTime then
-        Seq.steadyList[#Seq.steadyList + 1] = db
-        if loopDb then
-          Seq.loopSteadyList[#Seq.loopSteadyList + 1] = loopDb
-        end
-      end
-      if el >= Seq.burst then
-        Seq.steady = MeanDb(Seq.steadyList)
-        Seq.loopSteady = MeanDb(Seq.loopSteadyList)
-        Controls.TestAtMic.Value = Clamp(Seq.steady or -100, -100, 20)
-        TestSignal(false)
-        Seq.state = "decay"
-        Seq.t0 = now
-        Seq.decay = {}
-        Seq.loopDecay = {}
-      end
-    elseif Seq.state == "decay" then
-      AddSample(Seq.decay, el, db)
-      if loopDb then
-        AddSample(Seq.loopDecay, el, loopDb)
-      end
-      if el >= DecayMax or (el > 0.1 and db <= Seq.floor + 3) then
-        FinishRun()
-        Seq.state = "gap"
-        Seq.t0 = now
-      end
-    elseif Seq.state == "gap" then
-      if el >= GapTime then
-        if Seq.run >= Seq.runs then
-          if #Seq.results == 0 then
-            EndMeasure(false, "Measure failed: " .. (Seq.errors[1] or "no result"))
-          else
-            EndMeasure(true, string.format("RT60 %.2f s (%d of %d bursts), floor %.0f dB", Median(Seq.results),
-              #Seq.results, Seq.runs, Seq.floor))
-          end
-        else
-          StartBurst()
-        end
+  function BuildTestSteps(passes)
+    local steps = {}
+    for _, f in ipairs(Bands) do
+      steps[#steps + 1] = {kind = "floor", f = f}
+    end
+    for p = 1, passes do
+      steps[#steps + 1] = {kind = "sweep", dir = (p % 2 == 1) and "up" or "down", pass = p}
+      for b, f in ipairs(Bands) do
+        steps[#steps + 1] = {kind = "tone", f = f, band = b, pass = p}
       end
     end
+    return steps
   end
 
   function OnTick()
     local db = ReadMeter("Meter")
     if Seq then
-      if db == nil then
-        EndMeasure(false, "Mic meter lost during measurement")
+      local adb = ReadMeter("AMeter")
+      if adb == nil then
+        EndRun(false, "Analysis meter lost during the test")
         return
       end
-      Controls.MicLevel.Value = db
-      SeqStep(db, ReadMeter("LoopMeter"))
+      if db then
+        Controls.MicLevel.Value = db
+      end
+      StepTick(db, adb, ReadMeter("LoopMeter"))
       return
     end
     if db ~= nil then
@@ -802,45 +1127,82 @@ if Controls then
   end
 
   --*** Handlers ***
-  for i = 1, 4 do
-    Controls.ReductionSelect[i].EventHandler = function()
-      Controls.Reduction.String = ReductionNames[i]
-      ApplyReduction()
+  Controls.Reduction.EventHandler = function()
+    ApplyProcessing()
+  end
+  Controls.Bypass.EventHandler = function()
+    ApplyProcessing()
+  end
+  Controls.Calibrate.EventHandler = function()
+    if Seq then
+      return
+    end
+    ShowPrompt("Calibration plays a tone in the room. This will be a bit loud. Are you sure?", function()
+      StartRun("cal", {{kind = "floor", f = CalTone}, {kind = "cal", f = CalTone}})
+    end)
+  end
+  Controls.PromptYes.EventHandler = function()
+    local action = PromptAction
+    HidePrompt()
+    if action then
+      action()
     end
   end
-  Controls.Reduction.EventHandler = function()
-    ApplyReduction()
+  Controls.PromptCancel.EventHandler = function()
+    HidePrompt()
+    SetStatus(StatusCode == 2 and 2 or 0, "Calibration cancelled")
   end
-  Controls.Measure.EventHandler = function()
-    StartMeasure()
+  Controls.LaunchTest.EventHandler = function()
+    if Seq then
+      return
+    end
+    if not CalOk then
+      SetStatus(1, "Run Calibrate first and get \"Gain set within threshold\"")
+      return
+    end
+    if CalLevel ~= Controls.TestLevel.Value then
+      SetStatus(1, "Test Output Gain changed since calibration. Calibrate again.")
+      return
+    end
+    StartRun("test", BuildTestSteps(math.floor(Clamp(Controls.Passes.Value, 1, 3))))
   end
   Controls.Cancel.EventHandler = function()
+    HidePrompt()
     if Seq then
-      EndMeasure(false, "Measurement cancelled")
+      EndRun(false, "Test cancelled")
     end
   end
   Controls.TestLevel.EventHandler = function()
-    if Seq and Seq.state == "excite" then
-      SetDsp("TestGain", "gain", Controls.TestLevel.Value)
+    if CalOk and CalLevel ~= Controls.TestLevel.Value then
+      CalOk = false
+      Controls.GainOk.Boolean = false
+      Controls.GainCheck.String = "Test Output Gain changed: Calibrate again"
     end
   end
   Controls.MuteMicWhileMeasuring.EventHandler = function()
     if Seq then
-      MuteMicOut(Controls.MuteMicWhileMeasuring.Boolean)
+      SetDsp("OutGain", "mute", Controls.MuteMicWhileMeasuring.Boolean)
     end
   end
   Tick.EventHandler = OnTick
 
   --*** Init ***
   function Initialize()
-    print(PluginInfo.Name .. " starting, test signal " .. SignalMode)
+    print(PluginInfo.Name .. " starting")
     ProbeControls()
     Controls.Reduction.Choices = ReductionNames
     Controls.Measuring.Boolean = false
-    TestSignal(false)
-    MuteMicOut(false)
+    Controls.GainOk.Boolean = false
+    Controls.GainCheck.String = "Press Calibrate"
+    HidePrompt()
+    Analysis.problems = DecodeProblems(Controls.AnalysisData.String)
+    if Controls.Grade.String == "" then
+      Controls.Grade.String = GradeFor(Controls.RT60.Value)
+    end
+    TestOff()
+    SetDsp("OutGain", "mute", false)
     SetDsp("OutGain", "gain", 0)
-    ApplyReduction()
+    ApplyProcessing()
     Tick:Start(TickIdle)
   end
   Initialize()

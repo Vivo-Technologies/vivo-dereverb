@@ -1,40 +1,72 @@
--- Simulated room for the Dereverb tests (loaded with dofile before the plugin).
--- Energy model: while the test plays, the room sits at Base + TestGain dB; after the cut it decays
--- exponentially (RT60). The mic meter and the loop meter smooth power with time constant Tau and only
--- publish a new value every Update seconds, like a real meter control.
+-- Simulated room for the Dereverb tests (dofile it after defining the embedded components, before the plugin).
+-- The room has a frequency response (mode bumps) and a reverb time per frequency. The sine plays through
+-- TestGain into the room; the analysis band-pass (Abp) on the mic passes the tone with -24 dB per octave of
+-- detuning. Meters smooth power with time constant tau and publish only every `update` seconds.
 
-Room = {rt = 0.9, floor = -70, base = -18, tau = 0.02, update = 0.03, talk = nil, meterName = "rms.1"}
+Room = {
+  base = -18,                  -- dB at the mic for a 0 dB test signal
+  floor = -70,                 -- broadband noise
+  bandFloor = -75,             -- noise through the analysis band-pass
+  modes = {{f = 160, gain = 8, bw = 0.12}},
+  rt = {[125] = 0.7, [250] = 1.1, [500] = 0.55, [1000] = 0.5, [2000] = 0.45, [4000] = 0.4},
+  tau = 0.02, update = 0.03, talk = nil, meterName = "rms.1",
+}
+local Bands = {125, 250, 500, 1000, 2000, 4000}
 local E = 0          -- room energy from the test (linear power)
-local M, LM = 0, 0   -- smoothed meter power (mic, loop)
+local fCut = 1000    -- frequency that is decaying
+local M, AM, LM = 0, 0, 0
 local lastPub = -1
 local DT = 0.005
 
 local function P(db) return 10 ^ (db / 10) end
 local function Db(p) return 10 * math.log(math.max(p, 1e-20), 10) end
+local function L2(x) return math.log(x, 2) end
 
-function TestOn()
-  return not TestGain.mute.Boolean and (Room.sourceOn == nil or Room.sourceOn())
+function RoomResp(f)
+  local r = 0
+  for _, m in ipairs(Room.modes) do
+    local d = L2(f / m.f) / m.bw
+    r = r + m.gain * math.exp(-d * d)
+  end
+  return r
+end
+
+function RoomRt(f)
+  local x = L2(f / 125)
+  local i = math.floor(x) + 1
+  if i < 1 then return Room.rt[125] end
+  if i >= 6 then return Room.rt[4000] end
+  local a, b = Room.rt[Bands[i]], Room.rt[Bands[i + 1]]
+  return a + (b - a) * (x - (i - 1))
+end
+
+function TestOnNow()
+  return not TestGain.mute.Boolean
 end
 
 RoomTimer = Timer.New()
 RoomTimer.EventHandler = function()
-  local on = TestOn()
-  local src = on and P(Room.base + TestGain.gain.Value) or 0
+  local fs = Sine.frequency.Value
+  if fs <= 0 then fs = 1000 end
+  local on = TestOnNow()
   if on then
-    E = src
+    E = P(Room.base + TestGain.gain.Value + RoomResp(fs))
+    fCut = fs
   else
-    E = E * math.exp(-13.82 * DT / Room.rt)
+    E = E * math.exp(-13.82 * DT / RoomRt(fCut))
   end
-  local mic = E + P(Room.floor) + (Room.talk and P(Room.talk) or 0)
+  local fc = Abp.frequency.Value
+  if fc <= 0 then fc = 1000 end
+  local g = P(-24 * math.abs(L2(fCut / fc)))
   local a = 1 - math.exp(-DT / Room.tau)
-  M = M + a * (mic - M)
+  M = M + a * ((E + P(Room.floor) + (Room.talk and P(Room.talk) or 0)) - M)
+  AM = AM + a * ((E * g + P(Room.bandFloor)) - AM)
   LM = LM + a * ((on and P(TestGain.gain.Value) or 0) - LM)
   if Mock.clock - lastPub >= Room.update - 1e-9 then
     lastPub = Mock.clock
     Meter[Room.meterName].Value = Db(M)
-    if LoopMeter then
-      LoopMeter[Room.meterName].Value = Db(LM)
-    end
+    AMeter[Room.meterName].Value = Db(AM)
+    LoopMeter[Room.meterName].Value = Db(LM)
   end
 end
 RoomTimer:Start(DT)
@@ -48,5 +80,53 @@ do
       return nil
     end
     return old(t, k)
+  end
+end
+
+-- components every test defines the same way
+function DefineBlocks(opts)
+  opts = opts or {}
+  Hpf = Mock.DefineComponent("Hpf", {"frequency", "bypass"})
+  local peq = {"bypass"}
+  for i = 1, 4 do
+    for _, n in ipairs({"frequency", "gain", "bandwidth", "bypass"}) do peq[#peq + 1] = n .. "." .. i end
+  end
+  Peq = Mock.DefineComponent("Peq", peq)
+  local exp = {"threshold", "ratio", "attack", "hold", "range", "bypass"}
+  if not opts.noRelease then exp[#exp + 1] = "release" end
+  Exp = Mock.DefineComponent("Exp", exp)
+  local mn = opts.meterName or "rms.1"
+  Meter = Mock.DefineComponent("Meter", {mn})
+  AMeter = Mock.DefineComponent("AMeter", opts.noAMeter and {"peak"} or {mn})
+  LoopMeter = Mock.DefineComponent("LoopMeter", {mn})
+  Abp = Mock.DefineComponent("Abp", {"frequency"})
+  OutGain = Mock.DefineComponent("OutGain", {"gain", "mute"})
+  TestGain = Mock.DefineComponent("TestGain", opts.noTestMute and {"gain", "mute_missing"} or {"gain", "mute"})
+  Sine = Mock.DefineComponent("Sine", {"frequency", "level", "mute"})
+  if opts.noTestMute then
+    TestGain.mute_missing.Boolean = true
+    rawset(TestGain, "mute", nil)
+  end
+end
+
+-- apply each control's DefaultValue from the plugin's GetControls, as Designer does on drop-in
+-- (the mock starts every control at 0)
+function ApplyDefaults(path)
+  local fh = assert(io.open(path, "r"))
+  local src = fh:read("a")
+  fh:close()
+  local saved = Controls
+  Controls = nil
+  assert(load(src, "@" .. path))()
+  local list = GetControls(Properties)
+  Controls = saved
+  for _, c in ipairs(list) do
+    if c.DefaultValue ~= nil then
+      local n = c.Count or 1
+      for i = 1, n do
+        local ctl = n > 1 and Controls[c.Name][i] or Controls[c.Name]
+        ctl.Value = c.DefaultValue
+      end
+    end
   end
 end

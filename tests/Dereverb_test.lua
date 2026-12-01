@@ -1,47 +1,39 @@
--- Offline runtime test for Dereverb.qplug (Audio File test signal), with a simulated room whose meters
--- have ballistics and a slow update rate. Covers design time, pure functions, a full measure, the meter
--- limit flag, mic mute while measuring, Test Level, BurstTime changed mid-run, cancel, speech tracking.
+-- Offline runtime test for Dereverb.qplug 2.x with a simulated room (mode at 160 Hz, long 250 Hz band,
+-- speech RT60 0.5 s) whose meters have ballistics and a slow update rate.
+-- Covers: design time, pure functions, Calibrate prompt + gain check, Launch Test gating, the full test
+-- (sweep + tones), results, grade, EQ cuts, Low/Medium/High, Bypass, cancel, speech tracking.
 
 Mock.strict = true
-Properties = {["Test Signal"] = {Value = "Audio File"}, ["Debug Print"] = {Value = false}}
-
-Hpf = Mock.DefineComponent("Hpf", {"frequency", "bypass"})
-Exp = Mock.DefineComponent("Exp", {"threshold", "ratio", "attack", "hold", "release", "range", "bypass"})
-Meter = Mock.DefineComponent("Meter", {"rms.1"})
-LoopMeter = Mock.DefineComponent("LoopMeter", {"rms.1"})
-OutGain = Mock.DefineComponent("OutGain", {"gain", "mute"})
-TestGain = Mock.DefineComponent("TestGain", {"gain", "mute"})
-Player = Mock.DefineComponent("Player", {"root", "filename", "play", "stop", "gain"})
-Playing = false
-Player.play.EventHandler = function() Playing = true end
-Player.stop.EventHandler = function() Playing = false end
+Properties = {["Debug Print"] = {Value = false}}
 dofile("RoomSim.lua")
-Room.sourceOn = function() return Playing end
-Controls.MuteMicWhileMeasuring.Boolean = true -- DefaultValue = 1 in Designer; the mock does not apply defaults
-
+DefineBlocks()
+ApplyDefaults("../Dereverb.qplug")   -- TestLevel -20, Passes 2, MuteMicWhileMeasuring on, SpeechLevel -100...
 Mock.LoadScript("../Dereverb.qplug")
 
+local function Near(got, want, tol, msg)
+  Assert(got ~= nil and math.abs(got - want) <= tol, string.format("%s (got %s, want %s +- %s)", msg, tostring(got), want, tol))
+end
+
 --*** design time ***
-local fileProps = {["Test Signal"] = {Value = "Audio File"}, ["Debug Print"] = {Value = false}}
-local pinkProps = {["Test Signal"] = {Value = "Pink Noise"}, ["Debug Print"] = {Value = false}}
-AssertEq(#GetPins(fileProps), 3, "three pins")
-AssertEq(#GetComponents(fileProps), 7, "file mode components")
-AssertEq(#GetComponents(pinkProps), 7, "pink mode components")
-local function Row(w, src)
-  for _, r in ipairs(w) do
+local props = {["Debug Print"] = {Value = false}}
+AssertEq(#GetPins(props), 3, "three pins")
+AssertEq(#GetComponents(props), 10, "ten embedded blocks")
+local function Row(src)
+  for _, r in ipairs(GetWiring(props)) do
     if r[1] == src then return r end
   end
 end
-local w = GetWiring(fileProps)
-AssertEq(Row(w, "Mic In")[2], "Hpf Input", "mic in -> hpf")
-AssertEq(Row(w, "Hpf Output")[3], "Meter Input", "meter is post-HPF")
-AssertEq(Row(w, "OutGain Output")[2], "Mic Out", "out gain -> mic out")
-AssertEq(Row(w, "TestGain Output")[3], "LoopMeter Input", "loop meter on the test signal")
-AssertEq(Row(w, "Player Track 1")[2], "TestGain Input", "player through test gain")
-AssertEq(Row(GetWiring(pinkProps), "Pink Output")[2], "TestGain Input", "pink through test gain")
+AssertEq(Row("Mic In")[3], "Abp Input", "analysis band-pass on the raw mic")
+AssertEq(Row("Hpf Output")[2], "Peq Input", "hpf -> peq")
+AssertEq(Row("Peq Output")[2], "Exp Input", "peq -> expander")
+AssertEq(Row("OutGain Output")[2], "Mic Out", "mic out")
+AssertEq(Row("Sine Output")[2], "TestGain Input", "sine through test gain")
+AssertEq(Row("TestGain Output")[2], "Test Signal Out", "test signal out")
 local names = {}
-for _, c in ipairs(GetControls(fileProps)) do names[c.Name] = c end
-local layout = GetControlLayout(fileProps)
+for _, c in ipairs(GetControls(props)) do names[c.Name] = c end
+AssertEq(names.ReductionSelect, nil, "no reduction buttons")
+Assert(names.Bypass ~= nil and names.Bypass.ButtonType == "Toggle", "bypass toggle")
+local layout = GetControlLayout(props)
 for n, c in pairs(names) do
   if (c.Count or 1) > 1 then
     for i = 1, c.Count do Assert(layout[n .. " " .. i] ~= nil, "layout " .. n .. " " .. i) end
@@ -49,153 +41,213 @@ for n, c in pairs(names) do
     Assert(layout[n] ~= nil, "layout " .. n)
   end
 end
+AssertEq(layout.Reduction.Style, "ComboBox", "reduction is a drop-down")
 
 --*** init ***
-AssertEq(StatusCode, 0, "init OK: " .. Controls.Status.String)
-AssertEq(Controls.Reduction.String, "None", "starts None")
-AssertEq(Exp.bypass.Boolean, true, "None: expander bypassed")
-AssertEq(TestGain.mute.Boolean, true, "test signal muted at start")
-AssertEq(OutGain.mute.Boolean, false, "mic out live at start")
-AssertEq(Tick.period, 0.1, "idle tick is slow")
+AssertEq(Controls.Reduction.String, "Medium", "default Medium")
+AssertEq(#Controls.Reduction.Choices, 3, "Low/Medium/High only")
+AssertEq(Controls.Reduction.Choices[1], "Low", "choice 1")
+AssertEq(Controls.PromptText.IsInvisible, true, "prompt hidden")
+AssertEq(Controls.PromptYes.IsInvisible, true, "yes hidden")
+AssertEq(Controls.GainOk.Boolean, false, "gain not checked")
+AssertEq(TestGain.mute.Boolean, true, "test muted at start")
+AssertEq(Controls.TestLevel.Value, -20, "default test gain")
+AssertEq(Exp.threshold.Value, DefaultSpeech - 22, "Medium threshold from the default speech level")
+AssertEq(StatusCode, 1, "default values until tested: " .. Controls.Status.String)
 
 --*** pure functions ***
-local s = {}
-for i = 0, 200 do s[#s + 1] = {t = i * 0.01, db = -30 - 60 * (i * 0.01) / 0.8} end
-local rt, m = FitRT60(s, -30, -90)
-Assert(rt and math.abs(rt - 0.8) < 0.01, "exact decay 0.8 s")
-AssertEq(m, "T20", "T20")
-rt, m = FitRT60(s, -30, -58)
-AssertEq(m, "T13", "shortened range in a noisy room")
-local _, _, code = FitRT60(s, -30, -45)
-AssertEq(code, "quiet", "too quiet")
-_, _, code = FitRT60({{t = 0, db = -30}, {t = 0.01, db = -90}}, -30, -90)
-AssertEq(code, "fast", "too fast")
-AssertEq(Median({3, 1, 2}), 2, "median odd")
-AssertEq(Median({4, 1, 2, 3}), 2.5, "median even")
-Assert(math.abs(Percentile({1, 2, 3, 4, 5}, 0.9) - 4.6) < 1e-9, "p90")
-local list = {}
-AddSample(list, 0, -30); AddSample(list, 0.01, -30); AddSample(list, 0.02, -31)
-AssertEq(#list, 2, "repeated meter values dropped")
+local ok, text, d = GainVerdict(40, -30, -20)
+AssertEq(ok, true, "40 dB headroom OK")
+Assert(text:find("Gain set within threshold", 1, true), "threshold text")
+ok, text, d = GainVerdict(20, -50, -30)
+AssertEq(ok, false, "20 dB too quiet")
+AssertEq(d, 25, "raise by 25")
+Assert(text:find("raise Test Output Gain by 25 dB, to -5 dB", 1, true), "raise text: " .. text)
+ok, text, d = GainVerdict(20, -50, -10)
+Assert(text:find("amplifier", 1, true), "past full gain -> amplifier: " .. text)
+ok, text, d = GainVerdict(70, -20, -10)
+AssertEq(d, -25, "lower by 25")
+Assert(text:find("lower Test Output Gain by 25 dB", 1, true), "lower text: " .. text)
+ok, text, d = GainVerdict(50, -2, -10)
+AssertEq(ok, false, "hot mic")
+Assert(text:find("Too hot", 1, true), "hot text")
+AssertEq(GradeFor(0.35), "Excellent", "grade excellent")
+AssertEq(GradeFor(0.6), "Good", "grade good at limit")
+AssertEq(GradeFor(0.75), "Fair", "grade fair")
+AssertEq(GradeFor(1.2), "Poor", "grade poor")
+AssertEq(GradeFor(0), "Not measured", "grade unmeasured")
+Near(SweepFreq(0, "up"), 100, 0.01, "sweep starts low")
+Near(SweepFreq(SweepTime, "up"), 5000, 0.01, "sweep ends high")
+Near(SweepFreq(0, "down"), 5000, 0.01, "down sweep starts high")
+local resp = {}
+for k = 1, GridSize() do resp[k] = 0 end
+resp[GridIndex(800)] = 7
+local probs = FindProblems(resp, {0.5, 0.5, 0.5, 0.5, 0.5, 0.5})
+AssertEq(#probs, 1, "one peak found")
+Near(probs[1].f, 800, 30, "peak at 800")
+probs = FindProblems(resp, {0.5, 1.0, 0.5, 0.5, 0.5, 0.5})
+AssertEq(#probs, 2, "peak + long band")
+Near(probs[1].f, 250, 1, "long band 250 first by frequency")
+local enc = EncodeProblems(probs)
+local dec = DecodeProblems(enc)
+AssertEq(#dec, 2, "decode count")
+Near(dec[2].f, probs[2].f, 0.1, "decode freq")
+local lo = ComputeSettings("Low", false, 0.5, -70, -25, probs)
+local hi = ComputeSettings("High", false, 0.5, -70, -25, probs)
+Assert(hi.eq[1].gain < lo.eq[1].gain, "High cuts deeper than Low")
+Assert(lo.eq[1].gain < 0, "cuts are negative")
+AssertEq(hi.threshold, -40, "High threshold 15 below speech")
+local by = ComputeSettings("High", true, 0.5, -70, -25, probs)
+AssertEq(by.active, false, "bypass inactive")
+AssertEq(#by.eq, 0, "bypass no EQ")
+AssertEq(FreqText(160), "160 Hz", "freq text Hz")
+AssertEq(FreqText(2000), "2 kHz", "freq text kHz")
 
-local lo = ComputeSettings("Low", 0.9, -70, -25)
-local md = ComputeSettings("Med", 0.9, -70, -25)
-local hi = ComputeSettings("High", 0.9, -70, -25)
-Assert(lo.range < md.range and md.range < hi.range, "depth grows")
-Assert(lo.release > md.release and md.release > hi.release, "release shortens")
-AssertEq(hi.threshold, -40, "High: speech -25 minus 15")
-AssertEq(lo.threshold, -55, "Low: speech -25 minus 30")
-AssertEq(md.threshold, -47, "Med: speech -25 minus 22")
-AssertEq(ComputeSettings("Low", 0.9, -60, -25).threshold, -54, "noise floor +6 is the lower bound")
-AssertEq(ComputeSettings("Low", 0.9, -28, -25).threshold, -31, "never closer than 6 dB to speech (noisy room)")
-Assert(ComputeSettings("Low", 2.0, -70, -25).range > lo.range, "livelier room -> deeper")
-AssertEq(ComputeSettings("High", 5.0, -70, -25).range, 30, "depth capped")
-AssertEq(ComputeSettings("None", 0.9, -70, -25).active, false, "None inactive")
-AssertEq(ComputeSettings("High", nil, nil, nil).threshold, DefaultSpeech - 15, "defaults without measurement")
+--*** Launch before calibration ***
+Mock.Press(Controls.LaunchTest)
+AssertEq(Controls.Measuring.Boolean, false, "launch refused before calibration")
+Assert(Controls.Status.String:find("Calibrate first", 1, true), "says calibrate first")
 
---*** missing test file ***
-Controls.TestFile.String = " "
-Mock.Press(Controls.Measure)
-AssertEq(OutGain.mute.Boolean, true, "mic out muted while measuring")
-Mock.Advance(2)
-AssertEq(StatusCode, 1, "no test file -> compromised (processing still works)")
-Assert(Controls.Status.String:find("Test File", 1, true), "says set Test File")
-AssertEq(Controls.Measuring.Boolean, false, "stopped")
-AssertEq(OutGain.mute.Boolean, false, "mic out back on after a failed measure")
-AssertEq(TestGain.mute.Boolean, true, "test still muted")
+--*** Calibrate prompt: cancel ***
+Mock.Press(Controls.Calibrate)
+AssertEq(Controls.PromptText.IsInvisible, false, "prompt shown")
+Assert(Controls.PromptText.String:find("a bit loud", 1, true), "prompt text")
+AssertEq(TestGain.mute.Boolean, true, "nothing plays before Yes")
+Mock.Press(Controls.PromptCancel)
+AssertEq(Controls.PromptText.IsInvisible, true, "prompt hidden after cancel")
+Mock.Advance(3)
+AssertEq(Controls.Measuring.Boolean, false, "cancel started nothing")
+Assert(Controls.Status.String:find("Calibration cancelled", 1, true), "cancel status")
 
---*** full measurement, BurstTime changed mid-burst ***
-Controls.TestFile.String = "pink_noise.wav"
-Controls.TestLevel.Value = -12
-Controls.BurstTime.Value = 3
-Controls.Averages.Value = 3
-Mock.Press(Controls.Measure)
-AssertEq(Tick.period, 0.01, "fast tick while measuring")
-Mock.Advance(2.5)
-AssertEq(Playing, true, "burst playing")
-AssertEq(TestGain.mute.Boolean, false, "test gain open")
-AssertEq(TestGain.gain.Value, -12, "test level applied")
-AssertEq(Player.filename.String, "pink_noise.wav", "filename via .String")
-AssertEq(Player.root.String, "Audio/", "root")
-Controls.BurstTime.Value = 1 -- mid-burst change applies from the next burst only
-Mock.Press(Controls.Measure) -- ignored while measuring
-Mock.Advance(20)
-AssertEq(Controls.Measuring.Boolean, false, "finished")
+--*** Calibrate: too quiet ***
+Controls.TestLevel.Value = -45
+Mock.Press(Controls.Calibrate)
+Mock.Press(Controls.PromptYes)
+AssertEq(Controls.PromptYes.IsInvisible, true, "prompt hidden after yes")
+AssertEq(Controls.Measuring.Boolean, true, "calibrating")
+Mock.Advance(1)
+AssertEq(Sine.frequency.Value, 1000, "1 kHz calibration tone")
+AssertEq(Abp.frequency.Value, 1000, "band-pass on 1 kHz")
+Mock.Advance(5)
+AssertEq(Controls.Measuring.Boolean, false, "calibration done")
+AssertEq(Controls.GainOk.Boolean, false, "too quiet -> not OK")
+Assert(Controls.GainCheck.String:find("raise Test Output Gain by", 1, true), "tells the tech to raise: " .. Controls.GainCheck.String)
+AssertEq(TestGain.mute.Boolean, true, "muted after calibration")
+Mock.Press(Controls.LaunchTest)
+AssertEq(Controls.Measuring.Boolean, false, "launch refused after a failed calibration")
+
+--*** Calibrate: OK ***
+Controls.TestLevel.Value = -20
+Mock.Press(Controls.Calibrate)
+Mock.Press(Controls.PromptYes)
+Mock.Advance(6)
+AssertEq(Controls.GainOk.Boolean, true, "gain OK: " .. Controls.GainCheck.String)
+Assert(Controls.GainCheck.String:find("Gain set within threshold", 1, true), "within threshold text")
+Near(Controls.NoiseFloor.Value, -70, 1, "broadband noise floor")
+
+--*** changing the gain after calibration needs a new calibration ***
+Mock.Press(Controls.TestLevel, -15)
+AssertEq(Controls.GainOk.Boolean, false, "gain change clears OK")
+Mock.Press(Controls.LaunchTest)
+AssertEq(Controls.Measuring.Boolean, false, "launch refused after a gain change")
+Mock.Press(Controls.TestLevel, -20)
+Mock.Press(Controls.Calibrate)
+Mock.Press(Controls.PromptYes)
+Mock.Advance(6)
+AssertEq(Controls.GainOk.Boolean, true, "recalibrated")
+
+--*** full test ***
+Mock.Press(Controls.LaunchTest)
+AssertEq(Controls.Measuring.Boolean, true, "testing")
+AssertEq(OutGain.mute.Boolean, true, "mic out muted while testing")
+Mock.Advance(#Bands * FloorTime + 1.5) -- into the first sweep
+local f1 = Sine.frequency.Value
+Mock.Advance(1)
+local f2 = Sine.frequency.Value
+Assert(f2 > f1 and f1 >= 100 and f2 <= 5000, string.format("sweep rising (%.0f -> %.0f)", f1, f2))
+AssertEq(Abp.frequency.Value, f2, "band-pass follows the sweep")
+AssertEq(TestGain.mute.Boolean, false, "sine playing")
+Mock.Advance(60)
+AssertEq(Controls.Measuring.Boolean, false, "test finished")
 AssertEq(StatusCode, 0, "status OK: " .. Controls.Status.String)
-Assert(math.abs(Controls.RT60.Value - 0.9) < 0.11, "RT60 0.9 within 12% with meter ballistics (got " .. Controls.RT60.Value .. ")")
-Assert(Controls.MeterLimit.Value < 0.6, "meter limit small (got " .. Controls.MeterLimit.Value .. ")")
-Assert(math.abs(Controls.NoiseFloor.Value + 70) < 1, "noise floor -70")
-Assert(math.abs(Controls.TestAtMic.Value + 30) < 1, "test at mic = base -18 + level -12 (got " .. Controls.TestAtMic.Value .. ")")
-AssertEq(OutGain.mute.Boolean, false, "mic out back on")
+for i, f in ipairs(Bands) do
+  Near(Controls.BandRT[i].Value, Room.rt[f], Room.rt[f] * 0.15, "RT60 " .. f .. " Hz")
+end
+Near(Controls.RT60.Value, 0.5, 0.06, "speech RT60")
+AssertEq(Controls.Grade.String, "Good", "grade Good")
+Assert(Controls.MeterLimit.Value < 0.3, "meter limit small (got " .. Controls.MeterLimit.Value .. ")")
+local found160, found250 = false, false
+for _, p in ipairs(Analysis.problems) do
+  if math.abs(math.log(p.f / 160, 2)) < 0.17 then found160 = true end
+  if math.abs(math.log(p.f / 250, 2)) < 0.25 then found250 = true end
+end
+Assert(found160, "room mode near 160 Hz found: " .. Controls.Problems.String)
+Assert(found250, "long 250 Hz band found: " .. Controls.Problems.String)
+Assert(#Analysis.problems <= 4, "at most 4 cuts")
 AssertEq(TestGain.mute.Boolean, true, "test muted after")
-AssertEq(Tick.period, 0.1, "back to idle tick")
-Assert(Controls.Status.String:find("3 of 3", 1, true), "three bursts")
+AssertEq(OutGain.mute.Boolean, false, "mic out back on")
+Assert(Controls.AnalysisData.String ~= "", "analysis saved for redeploy")
 
---*** reduction select ***
-Mock.Press(Controls.ReductionSelect[4], true)
-AssertEq(Controls.Reduction.String, "High", "High")
-AssertEq(Controls.ReductionSelect[1].Boolean, false, "None off")
-local want = ComputeSettings("High", Controls.RT60.Value, Controls.NoiseFloor.Value, SpeechRef())
+--*** EQ applied, Low / Medium / High ***
+local p1 = Analysis.problems[1]
+Near(Peq["frequency.1"].Value, p1.f, 0.01, "EQ band 1 frequency")
+Assert(Peq["gain.1"].Value < 0, "EQ band 1 cut")
+AssertEq(Peq["bypass.1"].Boolean, false, "EQ band 1 on")
+local medCut = Peq["gain.1"].Value
+Mock.Press(Controls.Reduction, "High")
+Assert(Peq["gain.1"].Value < medCut, "High cuts deeper")
 AssertEq(Exp.ratio.Value, 4, "High ratio")
-AssertEq(Exp.threshold.Value, want.threshold, "High threshold")
-AssertEq(Exp.range.Value, want.range, "High range")
-AssertEq(Hpf.frequency.Value, 110, "High HPF")
-AssertEq(Exp.bypass.Boolean, false, "expander active")
 Mock.Press(Controls.Reduction, "Low")
-AssertEq(Controls.ReductionSelect[2].Boolean, true, "combo -> Low button")
-Mock.Press(Controls.Reduction, "bogus")
-AssertEq(Controls.Reduction.String, "None", "unknown -> None")
-AssertEq(Hpf.frequency.Value, 20, "None HPF 20")
-AssertEq(Hpf.bypass.Boolean, true, "None HPF bypassed")
+Assert(Peq["gain.1"].Value > medCut, "Low cuts less")
+AssertEq(Hpf.frequency.Value, 60, "Low HPF")
+if #Analysis.problems < 4 then
+  AssertEq(Peq["bypass.4"].Boolean, true, "unused EQ band bypassed")
+end
+Assert(Controls.Applied.String:find("^Low: HPF 60 Hz | EQ"), "applied text: " .. Controls.Applied.String)
 
---*** speech tracking moves the threshold ***
-Mock.Press(Controls.ReductionSelect[4], true)
+--*** Bypass ***
+Mock.Press(Controls.Bypass, true)
+AssertEq(Exp.bypass.Boolean, true, "bypass: expander off")
+AssertEq(Peq.bypass.Boolean, true, "bypass: EQ off")
+AssertEq(Hpf.bypass.Boolean, true, "bypass: HPF off")
+AssertEq(Peq["gain.1"].Value, 0, "bypass: EQ gains flat")
+AssertEq(Controls.Reduction.String, "Low", "bypass keeps the selection")
+Assert(Controls.Applied.String:find("^Bypass"), "applied says bypass")
+Mock.Press(Controls.Bypass, false)
+AssertEq(Exp.bypass.Boolean, false, "unbypass: expander on")
+Assert(Peq["gain.1"].Value < 0, "unbypass: cuts back")
+
+--*** speech tracking ***
+Mock.Press(Controls.Reduction, "High")
 Room.talk = -22
 Mock.Advance(30)
-Assert(math.abs(Controls.SpeechLevel.Value + 22) < 1.5, "speech level follows the talker (got " .. Controls.SpeechLevel.Value .. ")")
-Assert(math.abs(Exp.threshold.Value - (Controls.SpeechLevel.Value - 15)) < 1.01, "High threshold 15 below speech (got " .. Exp.threshold.Value .. ")")
+Near(Controls.SpeechLevel.Value, -22, 1.5, "speech level follows the talker")
+Near(Exp.threshold.Value, Controls.SpeechLevel.Value - 15, 1.01, "High threshold 15 below speech")
 Room.talk = nil
 
---*** cancel mid-run ***
-local rtBefore = Controls.RT60.Value
-Mock.Press(Controls.Measure)
-Mock.Advance(2.5)
-AssertEq(OutGain.mute.Boolean, true, "mic muted mid-run")
+--*** cancel mid-test ***
+local rt250 = Controls.BandRT[2].Value
+Mock.Press(Controls.LaunchTest)
+Mock.Advance(6)
 Mock.Press(Controls.Cancel)
+AssertEq(Controls.Measuring.Boolean, false, "cancel stops")
 AssertEq(TestGain.mute.Boolean, true, "cancel mutes test")
-AssertEq(Playing, false, "cancel stops player")
 AssertEq(OutGain.mute.Boolean, false, "cancel unmutes mic")
-AssertEq(StatusCode, 1, "cancel status code")
-Assert(Controls.Status.String:find("cancelled", 1, true), "cancel text stays: " .. Controls.Status.String)
-AssertEq(Controls.RT60.Value, rtBefore, "cancel keeps RT60")
+Assert(Controls.Status.String:find("cancelled", 1, true), "cancel text")
+AssertEq(Controls.BandRT[2].Value, rt250, "cancel keeps results")
 
---*** mic mute optional ***
-Controls.MuteMicWhileMeasuring.Boolean = false
-Mock.Press(Controls.Measure)
-Mock.Advance(0.5)
-AssertEq(OutGain.mute.Boolean, false, "mic not muted when the option is off")
-Mock.Press(Controls.Cancel)
-Controls.MuteMicWhileMeasuring.Boolean = true
+--*** a poor room ***
+for f, _ in pairs(Room.rt) do Room.rt[f] = 1.4 end
+Mock.Press(Controls.LaunchTest)
+Mock.Advance(90)
+AssertEq(Controls.Grade.String, "Poor", "long room grades Poor (RT60 " .. Controls.RT60.Value .. ")")
 
---*** room faster than a slow meter -> flagged ***
-Room.rt = 0.4
-Room.tau = 0.1
-Controls.BurstTime.Value = 3
-Mock.Press(Controls.Measure)
-Mock.Advance(20)
-AssertEq(StatusCode, 1, "meter-limited -> compromised: " .. Controls.Status.String)
-Assert(Controls.Status.String:find("upper bound", 1, true), "says upper bound")
-Assert(Controls.MeterLimit.Value > 1, "meter limit seen (got " .. Controls.MeterLimit.Value .. ")")
-Mock.Press(Controls.ReductionSelect[3], true)
-Assert(Controls.Status.String:find("upper bound", 1, true), "flag stays on reduction change")
-Room.rt = 0.9
-Room.tau = 0.02
-
---*** too quiet ***
-Room.base = -45
-Mock.Press(Controls.Measure)
-Mock.Advance(20)
-AssertEq(StatusCode, 1, "too quiet -> compromised")
-Assert(Controls.Status.String:find("Raise Test Level", 1, true), "too quiet message")
-Room.base = -18
+--*** too hot at the mic ***
+Room.base = 10
+Mock.Press(Controls.Calibrate)
+Mock.Press(Controls.PromptYes)
+Mock.Advance(6)
+AssertEq(Controls.GainOk.Boolean, false, "too hot -> not OK")
+Assert(Controls.GainCheck.String:find("lower Test Output Gain", 1, true), "tells the tech to lower: " .. Controls.GainCheck.String)
 
 Mock.realprint(string.format("Dereverb_test: %d passed, %d failed", Mock.passes, Mock.failures))
