@@ -68,6 +68,11 @@ RoomTimer.EventHandler = function()
     Meter[Room.meterName].Value = Db(M)
     AMeter[Room.meterName].Value = Db(AM)
     LoopMeter[Room.meterName].Value = Db(LM)
+    -- each band's expander detector sees about 8 dB less than the broadband mic
+    for b = 1, 6 do
+      local det = rawget(_G["BandExp" .. b], "detector.level")
+      if det then det.Value = Db(M) - 8 end
+    end
   end
 end
 RoomTimer:Start(DT)
@@ -93,9 +98,21 @@ function DefineBlocks(opts)
     for _, n in ipairs({"frequency", "gain", "bandwidth", "bypass"}) do peq[#peq + 1] = n .. "." .. i end
   end
   Peq = Mock.DefineComponent("Peq", peq)
-  local exp = opts.expNames or {"threshold", "ratio", "attack", "hold", "range", "bypass"}
-  if not opts.noRelease and not opts.expNames then exp[#exp + 1] = "release" end
-  Exp = Mock.DefineComponent("Exp", exp)
+  -- six band stages: band-pass, expander (Designer 10.5 names by default), 3x1 mixer
+  local mix = {"output.1.gain", "output.1.mute"}
+  for i = 1, 3 do
+    for _, k in ipairs({"mute", "gain", "invert", "output.1.mute", "output.1.gain"}) do mix[#mix + 1] = "input." .. i .. "." .. k end
+  end
+  for b = 1, 6 do
+    local exp = {}
+    for _, n in ipairs(opts.expNames or {"threshold.level", "ratio", "attack", "release", "depth", "soft.knee",
+        "detector.level", "applied.gain", "bypass"}) do
+      if not (opts.noRelease and b == 1 and n == "release") then exp[#exp + 1] = n end
+    end
+    _G["BandBP" .. b] = Mock.DefineComponent("BandBP" .. b, {"frequency", "bandwidth", "gain"})
+    _G["BandExp" .. b] = Mock.DefineComponent("BandExp" .. b, exp)
+    _G["BandMix" .. b] = Mock.DefineComponent("BandMix" .. b, mix)
+  end
   local mn = opts.meterName or "rms.1"
   local function M(list)
     if opts.meterTime then list[#list + 1] = opts.meterTime end

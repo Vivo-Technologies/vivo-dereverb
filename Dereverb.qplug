@@ -1,4 +1,4 @@
--- Vivo~Dereverb  2.5.0.0
+-- Vivo~Dereverb  3.0.0.0
 -- Auth: PM   Client: Vivo (internal)   Date: 12/01/26
 -- Purpose: room tuning for a mic. A sine test finds the room's reverberant frequencies and reverb time,
 --          grades the room, and applies EQ cuts + reverb tail reduction to the mic (Low / Medium / High).
@@ -10,8 +10,9 @@
 --        (passes alternate up and down so meter lag cancels out)
 --     2. a tone at each octave 125 Hz - 4 kHz, cut off hard -> reverb time (RT60) per band
 --   Results: RT60 per band, speech RT60 (500 Hz - 2 kHz), grade, up to 4 problem frequencies.
---   Mic: Mic In -> High-Pass -> Parametric EQ (cuts at the problem frequencies) -> Expander (tail between
---   words, threshold below the live speech level) -> Output Gain -> Mic Out. Bypass = all three flat.
+--   Mic: Mic In -> High-Pass -> Parametric EQ (cuts at the problem frequencies) -> 6-band expander (one
+--   octave band each, 125 Hz - 4 kHz: release and depth from that band's RT60, threshold below that band's
+--   live speech level) -> Output Gain -> Mic Out. Bypass = all flat.
 --   Lua cannot read audio samples, so all analysis is done with meters on embedded filters.
 -- @controls: Reduction (Text); Bypass (Button/Toggle); Calibrate (Button/Trigger); PromptText (Indicator/Text);
 --   PromptYes (Button/Trigger); PromptCancel (Button/Trigger); GainCheck (Indicator/Text); GainOk (Indicator/Led);
@@ -19,11 +20,12 @@
 --   Passes (Knob); MuteMicWhileMeasuring (Button/Toggle); Grade (Indicator/Text); RT60 (Knob);
 --   BandRT (Knob, count 6); Problems (Indicator/Text); NoiseFloor (Knob); MeterLimit (Knob); SpeechLevel (Knob);
 --   MicLevel (Indicator/Meter); Applied (Indicator/Text); AnalysisData (Text); Status (Indicator/Status)
--- @components: Hpf, Peq, Exp, Meter, Abp, AMeter, LoopMeter, OutGain, TestGain, Sine (embedded)
+-- @components: Hpf, Peq, BandBP1-6, BandExp1-6, BandMix1-6, Meter, Abp, AMeter, LoopMeter, OutGain, TestGain,
+--   Sine, RtaSel, RtaBP (embedded)
 
 PluginInfo = {
-  Name = "Vivo~Dereverb v2.5.0.0",
-  Version = "2.5.0.0",
+  Name = "Vivo~Dereverb v3.0.0.0",
+  Version = "3.0.0.0",
   Id = "cd00b8ff-eb70-447f-bf7e-aa343c048724",
   Author = "Pierce Mims (Vivo Technologies)",
   Manufacturer = "Vivo Technologies",
@@ -68,11 +70,26 @@ function GetPins(props)
   }
 end
 
+-- multiband expander: one series stage per octave band (topology proven in Vivo~Dynamic EQ):
+--   stage out = in - BP(in) + Exp(BP(in)); the mixer's input 2 is inverted. With the expander open the
+--   stage is flat; below threshold the band is turned down by up to the expander's depth.
+function BandComponents()
+  local t = {}
+  for b = 1, #Bands do
+    table.insert(t, {Name = "BandBP" .. b, Type = "filter_bandpass", Properties = {multi_channel_type = 1,
+      response_panel_enabled = false}})
+    table.insert(t, {Name = "BandExp" .. b, Type = "expander", Properties = {b_has_sidechain = false,
+      detector_time = 0.005, bypass_mode = 0, multi_channel_type = 1}})
+    table.insert(t, {Name = "BandMix" .. b, Type = "mixer", Properties = {n_inputs = 3, n_outputs = 1,
+      label_controls = false, crosspoint_mute = true, input_bank_strategy = 0, output_bank_strategy = 0}})
+  end
+  return t
+end
+
 function GetComponents(props)
-  return {
+  local list = {
     {Name = "Hpf", Type = "filter_highpass", Properties = {max_slope = 12, multi_channel_type = 1, response_panel_enabled = false}},
     {Name = "Peq", Type = "equalizer_parametric", Properties = {n_bands = EqBands, bandwidth_q_factor = 0, multi_channel_type = 1, response_panel_enabled = false}},
-    {Name = "Exp", Type = "expander", Properties = {b_has_sidechain = false, detector_time = 0.005, bypass_mode = 0, multi_channel_type = 1}},
     {Name = "Meter", Type = "meter2", Properties = {meter_type = 1, multi_channel_type = 1}},
     {Name = "Abp", Type = "filter_bandpass", Properties = {multi_channel_type = 1}},
     {Name = "AMeter", Type = "meter2", Properties = {meter_type = 1, multi_channel_type = 1}},
@@ -85,20 +102,33 @@ function GetComponents(props)
       crosspoint_mute = true, input_bank_strategy = 0, output_bank_strategy = 0}},
     {Name = "RtaBP", Type = "rta_bandpass", Properties = {n_bands = RtaBands}},
   }
+  for _, c in ipairs(BandComponents()) do
+    table.insert(list, c)
+  end
+  return list
 end
 
 function GetWiring(props)
-  return {
+  local w = {
     {"Mic In", "Hpf Input", "Abp Input", "RtaSel Input 1"},
     {"Hpf Output", "Peq Input"},
-    {"Peq Output", "Exp Input", "Meter Input"},
-    {"Exp Output", "OutGain Input"},
+    {"Peq Output", "BandBP1 Input", "BandMix1 Input 1", "Meter Input"},
     {"OutGain Output", "Mic Out", "RtaSel Input 2"},
     {"RtaSel Output 1", "RtaBP Input"},
     {"Abp Output", "AMeter Input"},
     {"Sine Output", "TestGain Input"},
     {"TestGain Output", "Test Signal Out", "LoopMeter Input"},
   }
+  for b = 1, #Bands do
+    table.insert(w, {"BandBP" .. b .. " Output", "BandExp" .. b .. " Input", "BandMix" .. b .. " Input 2"})
+    table.insert(w, {"BandExp" .. b .. " Output", "BandMix" .. b .. " Input 3"})
+    if b < #Bands then
+      table.insert(w, {"BandMix" .. b .. " Output 1", "BandBP" .. (b + 1) .. " Input", "BandMix" .. (b + 1) .. " Input 1"})
+    else
+      table.insert(w, {"BandMix" .. b .. " Output 1", "OutGain Input"})
+    end
+  end
+  return w
 end
 
 function GetControls(props)
@@ -294,6 +324,8 @@ if Controls then
   SpeechWindow = 20
   SpeechGate = 15
   SpeechPercentile = 0.9
+  BandOffset = -8          -- an octave band sits about this far below the broadband level (until tracked)
+  BandBw = 1.0             -- band-pass width, octaves
 
   -- per level: expander ratio / depth / margin below speech / release k, HPF, EQ cut scale
   Profiles = {
@@ -326,9 +358,13 @@ if Controls then
     eqGain = {"gain.%d", "gain %d", "band.%d.gain"},
     eqBw = {"bandwidth.%d", "bandwidth %d", "band.%d.bandwidth"},
     eqBypass = {"bypass.%d", "bypass %d", "band.%d.bypass"},
+    detector = {"detector.level", "input.level"},       -- expander's own level (per-band speech tracking)
+    applied = {"applied.gain", "gain.reduction"},      -- expander's gain change (graph)
+    bandwidth = {"bandwidth"},
   }
   Keywords = {
     meterTime = {"response"},
+    detector = {"detector"},
     threshold = {"threshold"},
     ratio = {"ratio"},
     attack = {"attack"},
@@ -353,6 +389,7 @@ if Controls then
   CalLevel = nil
   MeterLimited = false
   Analysis = {problems = {}}
+  BandSpeech = {}          -- per-band speech level (dB) from each expander's detector, nil until tracked
 
   function Dbg(...)
     if DebugOn then
@@ -657,10 +694,24 @@ if Controls then
   end
 
   -- settings for the DSP blocks
-  function ComputeSettings(name, bypass, rt60, floor, speech, problems)
+  -- one band's expander: depth and release from the band's RT60, threshold below the band's speech level
+  function BandSettings(p, rt, speech, floor)
+    local threshold = math.max(speech - p.margin, floor + 6)
+    threshold = Clamp(math.min(threshold, speech - 6), -60, 0)
+    return {
+      ratio = p.ratio,
+      depth = Clamp(p.range * Clamp(rt / 0.6, 0.5, 2), 3, 30),
+      release = Clamp(rt * p.releaseK, 0.02, 0.5),
+      attack = 0.005,
+      threshold = threshold,
+    }
+  end
+
+  function ComputeSettings(name, bypass, rt60, floor, speech, problems, bandRt, bandSpeech)
     local p = Profiles[name] or Profiles.Medium
     if bypass then
-      return {active = false, ratio = 1, range = 0, hpf = 20, threshold = -60, attack = 0.005, hold = 0.005, release = 0.1, eq = {}}
+      return {active = false, ratio = 1, range = 0, hpf = 20, threshold = -60, attack = 0.005, hold = 0.005, release = 0.1,
+        eq = {}, bands = {}}
     end
     rt60 = (rt60 and rt60 > 0) and rt60 or DefaultRT60
     floor = (floor and floor > -100) and floor or DefaultFloor
@@ -672,6 +723,12 @@ if Controls then
     for i, pr in ipairs(problems or {}) do
       eq[i] = {f = pr.f, gain = -CutFor(pr, p.eqScale), bw = pr.bw}
     end
+    local bands = {}
+    for b = 1, #Bands do
+      local rt = (bandRt and bandRt[b] and bandRt[b] > 0) and bandRt[b] or rt60
+      local sp = (bandSpeech and bandSpeech[b]) or (speech + BandOffset)
+      bands[b] = BandSettings(p, rt, sp, floor + BandOffset)
+    end
     return {
       active = true,
       ratio = p.ratio,
@@ -682,6 +739,7 @@ if Controls then
       release = Clamp(rt60 * p.releaseK, 0.02, 0.5),
       hpf = p.hpf,
       eq = eq,
+      bands = bands,
     }
   end
 
@@ -693,9 +751,14 @@ if Controls then
     for _, e in ipairs(s.eq) do
       eq[#eq + 1] = string.format("%s %.0f dB", FreqText(e.f), e.gain)
     end
-    return string.format("HPF %d Hz | EQ %s | expander %.0f dB, %.1f:1, %.0f dB deep, release %d ms",
-      math.floor(s.hpf + 0.5), #eq > 0 and table.concat(eq, ", ") or "flat (no test yet)", s.threshold, s.ratio, s.range,
-      math.floor(s.release * 1000 + 0.5))
+    local dLo, dHi, rLo, rHi = 99, 0, 99, 0
+    for _, b in ipairs(s.bands) do
+      dLo, dHi = math.min(dLo, b.depth), math.max(dHi, b.depth)
+      rLo, rHi = math.min(rLo, b.release), math.max(rHi, b.release)
+    end
+    return string.format("HPF %d Hz | EQ %s | 6-band expander %.1f:1, %.0f-%.0f dB deep, release %d-%d ms",
+      math.floor(s.hpf + 0.5), #eq > 0 and table.concat(eq, ", ") or "flat (no test yet)", s.ratio, dLo, dHi,
+      math.floor(rLo * 1000 + 0.5), math.floor(rHi * 1000 + 0.5))
   end
 
   --*** Embedded block access ***
@@ -895,8 +958,7 @@ if Controls then
 
   function ProbeControls()
     local need = {
-      {"Hpf", "frequency"}, {"Exp", "threshold"}, {"Exp", "ratio"}, {"Exp", "attack"},
-      {"Exp", "release"}, {"Exp", "range"}, {"Meter", "meter"}, {"AMeter", "meter", true}, {"LoopMeter", "meter"},
+      {"Hpf", "frequency"}, {"Meter", "meter"}, {"AMeter", "meter", true}, {"LoopMeter", "meter"},
       {"Abp", "frequency", true}, {"OutGain", "mute"}, {"TestGain", "gain", true}, {"TestGain", "mute", true},
       {"Sine", "frequency", true},
     }
@@ -907,6 +969,14 @@ if Controls then
       end
       if n[3] then
         Critical[id] = true
+      end
+    end
+    for b = 1, #Bands do
+      for _, n in ipairs({{"BandBP", "frequency"}, {"BandExp", "threshold"}, {"BandExp", "ratio"}, {"BandExp", "attack"},
+          {"BandExp", "release"}, {"BandExp", "range"}}) do
+        if GetCtl(n[1] .. b, n[2]) == nil then
+          Missing[n[1] .. b .. "." .. n[2]] = true
+        end
       end
     end
     for i = 1, EqBands do
@@ -1026,7 +1096,8 @@ if Controls then
     Controls.Reduction.String = name
     local bypass = Controls.Bypass.Boolean
     local rt = Controls.RT60.Value
-    local s = ComputeSettings(name, bypass, rt, Controls.NoiseFloor.Value, SpeechRef(), Analysis.problems)
+    local s = ComputeSettings(name, bypass, rt, Controls.NoiseFloor.Value, SpeechRef(), Analysis.problems, BandRts(),
+      BandSpeech)
     AppliedSettings = s
     SetDsp("Hpf", "frequency", s.hpf)
     if GetCtl("Hpf", "bypass") then
@@ -1048,17 +1119,7 @@ if Controls then
     if GetCtl("Peq", "bypass") then
       SetDsp("Peq", "bypass", not s.active)
     end
-    SetDsp("Exp", "threshold", s.threshold)
-    SetDsp("Exp", "ratio", s.ratio)
-    SetDsp("Exp", "attack", s.attack)
-    if GetCtl("Exp", "hold") then
-      SetDsp("Exp", "hold", s.hold)
-    end
-    SetDsp("Exp", "release", s.release)
-    SetDsp("Exp", "range", s.range)
-    if GetCtl("Exp", "bypass") then
-      SetDsp("Exp", "bypass", not s.active)
-    end
+    ApplyBands(s)
     Controls.Applied.String = (bypass and "Bypass" or name) .. ": " .. DescribeSettings(s)
     Dirty = true
     if quiet or Seq then
@@ -1076,12 +1137,72 @@ if Controls then
     end
   end
 
+  function BandRts()
+    local t = {}
+    for b = 1, #Bands do
+      t[b] = Controls.BandRT[b].Value
+    end
+    return t
+  end
+
+  -- the stage mixers: every input to output 1 at 0 dB, input 2 (the band) inverted. Active: dry - band +
+  -- expanded band. Bypass: only the dry input stays open, so the stage passes flat.
+  function RouteBands(active)
+    for b = 1, #Bands do
+      local mx = "BandMix" .. b
+      for i = 1, 3 do
+        SetDsp(mx, "input." .. i .. ".output.1.mute", false)
+        SetDsp(mx, "input." .. i .. ".output.1.gain", 0)
+        SetDsp(mx, "input." .. i .. ".gain", 0)
+        SetDsp(mx, "input." .. i .. ".invert", i == 2)
+        SetDsp(mx, "input." .. i .. ".mute", i > 1 and not active)
+      end
+      SetDsp(mx, "output.1.gain", 0)
+      SetDsp(mx, "output.1.mute", false)
+    end
+  end
+
+  function ApplyBands(s)
+    RouteBands(s.active)
+    for b, f in ipairs(Bands) do
+      SetDsp("BandBP" .. b, "frequency", f)
+      if GetCtl("BandBP" .. b, "bandwidth") then
+        SetDsp("BandBP" .. b, "bandwidth", BandBw)
+      end
+      if GetCtl("BandBP" .. b, "gain") then
+        SetDsp("BandBP" .. b, "gain", 0)
+      end
+      local e = "BandExp" .. b
+      local bs = s.bands[b]
+      if bs then
+        SetDsp(e, "threshold", bs.threshold)
+        SetDsp(e, "ratio", bs.ratio)
+        SetDsp(e, "attack", bs.attack)
+        SetDsp(e, "release", bs.release)
+        SetDsp(e, "range", bs.depth)
+      end
+      if GetCtl(e, "bypass") then
+        SetDsp(e, "bypass", not s.active)
+      end
+    end
+  end
+
+  -- each band's level from its expander's detector; nil when the block has no such control
+  function ReadBandLevels()
+    local t = {}
+    for b = 1, #Bands do
+      local c = GetCtl("BandExp" .. b, "detector")
+      t[b] = c and c.Value or nil
+    end
+    return t
+  end
+
   --*** Speech level tracking (idle only) ***
   function TrackSpeech(db)
     local now = Timer.Now()
     local floor = Controls.NoiseFloor.Value > -100 and Controls.NoiseFloor.Value or DefaultFloor
     if db > floor + SpeechGate then
-      Speech[#Speech + 1] = {t = now, db = db}
+      Speech[#Speech + 1] = {t = now, db = db, bands = ReadBandLevels()}
     end
     while Speech[1] and now - Speech[1].t > SpeechWindow do
       table.remove(Speech, 1)
@@ -1101,10 +1222,29 @@ if Controls then
     local old = Controls.SpeechLevel.Value
     local new = old > -100 and (old + 0.3 * (p - old)) or p
     Controls.SpeechLevel.Value = Clamp(new, -99, 20)
-    local before = AppliedSettings and AppliedSettings.threshold or -100
+    -- the same 90th percentile per band, from the expanders' detectors while speech is present
+    for b = 1, #Bands do
+      local bv = {}
+      for _, sp in ipairs(Speech) do
+        if sp.bands and sp.bands[b] then
+          bv[#bv + 1] = sp.bands[b]
+        end
+      end
+      if #bv >= 20 then
+        local bp = Percentile(bv, SpeechPercentile)
+        BandSpeech[b] = BandSpeech[b] and (BandSpeech[b] + 0.3 * (bp - BandSpeech[b])) or bp
+      end
+    end
     local after = ComputeSettings(CurrentReduction(), Controls.Bypass.Boolean, Controls.RT60.Value, Controls.NoiseFloor.Value,
-      SpeechRef(), Analysis.problems).threshold
-    if math.abs(after - before) >= 1 then
+      SpeechRef(), Analysis.problems, BandRts(), BandSpeech)
+    local moved = not AppliedSettings or math.abs(after.threshold - AppliedSettings.threshold) >= 1
+    for b, bs in ipairs(after.bands) do
+      local was = AppliedSettings and AppliedSettings.bands and AppliedSettings.bands[b]
+      if not was or math.abs(bs.threshold - was.threshold) >= 1 then
+        moved = true
+      end
+    end
+    if moved then
       ApplyProcessing(true)
     end
   end
@@ -1771,6 +1911,38 @@ if Controls then
     return g:toString()
   end
 
+  -- live gain change of each band's expander, as a bar down from 0 dB over that octave
+  BandCut = {}
+  function ReadBandCuts()
+    local moved = false
+    for b = 1, #Bands do
+      local c = GetCtl("BandExp" .. b, "applied")
+      local v = c and -math.abs(c.Value) or 0
+      if math.abs(v - (BandCut[b] or 0)) > 0.5 then
+        moved = true
+      end
+      BandCut[b] = v
+    end
+    return moved
+  end
+
+  function DrawBandCuts(doc)
+    if not (AppliedSettings and AppliedSettings.active) then
+      return
+    end
+    local y0 = R1(YDb(0))
+    for b, f in ipairs(Bands) do
+      local v = BandCut[b] or 0
+      if v < -0.5 then
+        local x1 = R1(XFreq(f / 1.33))
+        local x2 = R1(XFreq(f * 1.33))
+        local y = R1(YDb(v))
+        doc:add(LiteSvg.Polygon({x1, y0, x2, y0, x2, y, x1, y}, {fill = "#E06A5A", fill_opacity = 0.35,
+          stroke = "#E06A5A", stroke_width = 1}))
+      end
+    end
+  end
+
   function Draw()
     if Dirty or not StaticLayer then
       Dirty = false
@@ -1782,6 +1954,7 @@ if Controls then
       DrawRta(doc)
     end
     doc:add({s = StaticLayer})
+    DrawBandCuts(doc)
     if Seq and Seq.st and Seq.st.kind ~= "floor" then
       local fc = GetCtl("Sine", "frequency")
       local f = fc and fc.Value or 0
@@ -1819,7 +1992,8 @@ if Controls then
     if live then
       UpdateRta()
     end
-    if live or Dirty or Seq or GraphWasLive then
+    local cuts = ReadBandCuts()
+    if live or Dirty or Seq or GraphWasLive or cuts then
       SafeDraw()
     end
     GraphWasLive = live or Seq ~= nil

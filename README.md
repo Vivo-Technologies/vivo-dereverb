@@ -1,4 +1,4 @@
-# Vivo~Dereverb 2.5.0.0
+# Vivo~Dereverb 3.0.0.0
 
 Q-SYS plugin for mic room tuning. A sine test played in the room finds the **reverberant frequencies** and the
 **reverb time per band**, grades the room's acoustics (**Poor / Fair / Good / Excellent**), and processes the mic
@@ -70,6 +70,30 @@ Status codes:
 - **0** OK
 - **1** compromised: default values, a failed or cancelled test, meter-limited, or a missing or rejected control
 - **2** fault: the analysis meter, band-pass, sine or test-gain mute is missing (testing is blocked)
+
+## 3.0.0.0: multiband expander
+The single broadband expander is replaced by **six octave-band expanders** (125 Hz - 4 kHz), in series stages built
+the way Vivo~Dynamic EQ builds its bands. Each stage is `in - BP(in) + Exp(BP(in))` through a 3x1 mixer with input 2
+inverted. With the expander open the stage is flat. Below threshold, that octave is turned down by up to the depth.
+
+**What the test sets, once:**
+- Per band, from that band's RT60: depth = profile depth x (RT60 / 0.6 s), held to 3-30 dB, and release = RT60 x
+  the profile's release factor, held to 20-500 ms.
+- A long, boomy band gets cut deeper and held longer than a dry band.
+
+**What runs constantly:**
+- The six expanders, in DSP, sample by sample.
+- In Lua every 2 s: each band's threshold follows that band's speech level. This is the 90th percentile of the
+  expander's own `detector.level` while the broadband mic shows speech. The threshold sits at band speech minus the
+  profile margin, at least band floor +6 dB, at most band speech -6 dB, within -60..0 dB.
+- Until a band has 20 speech samples, it assumes the broadband level -8 dB.
+
+**Graph:** red bars show each band's live cut (from the expanders' `applied.gain`).
+
+**Bypass:** each stage passes only its dry input, and the band expanders are bypassed.
+
+New embedded blocks: `BandBP1-6` (filter_bandpass, 1 octave), `BandExp1-6` (expander), `BandMix1-6` (mixer 3x1).
+The `Exp` block is gone. Drop in a fresh copy: the components changed.
 
 ## 2.5.0.0 changes
 - **Graph on Main** (the same approach as Vivo~Dynamic EQ: SVG text in a button legend):
@@ -159,7 +183,7 @@ MEDIUM (two-way door, one room, in the mic path).
 ## Tests
 ```
 cd tests
-py <KIT>/tools/run_test.py Dereverb_test.lua          # 218 checks, simulated room (160 Hz mode, long 250 Hz band)
+py <KIT>/tools/run_test.py Dereverb_test.lua          # 241 checks, simulated room (160 Hz mode, long 250 Hz band)
 py <KIT>/tools/run_test.py Dereverb_draw_cost.lua     # graph cost per frame (Core execution limit)
-py <KIT>/tools/run_test.py Dereverb_safety_test.lua   # 42 checks: RTA missing, run error, real 10.5 expander names, dump filter, missing names, keyword search, range clamp, fast meters, safety faults
+py <KIT>/tools/run_test.py Dereverb_safety_test.lua   # 41 checks: RTA missing, run error, real 10.5 expander names, dump filter, missing names, keyword search, range clamp, fast meters, safety faults
 ```

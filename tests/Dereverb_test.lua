@@ -17,7 +17,7 @@ end
 --*** design time ***
 local props = {["Debug Print"] = {Value = false}}
 AssertEq(#GetPins(props), 3, "three pins")
-AssertEq(#GetComponents(props), 12, "twelve embedded blocks (10 + RTA selector + RTA)")
+AssertEq(#GetComponents(props), 29, "29 embedded blocks (11 + 6 band stages of 3)")
 local function Row(src)
   for _, r in ipairs(GetWiring(props)) do
     if r[1] == src then return r end
@@ -25,7 +25,13 @@ local function Row(src)
 end
 AssertEq(Row("Mic In")[3], "Abp Input", "analysis band-pass on the raw mic")
 AssertEq(Row("Hpf Output")[2], "Peq Input", "hpf -> peq")
-AssertEq(Row("Peq Output")[2], "Exp Input", "peq -> expander")
+AssertEq(Row("Peq Output")[2], "BandBP1 Input", "peq -> band stage 1")
+AssertEq(Row("Peq Output")[3], "BandMix1 Input 1", "peq -> stage 1 dry input")
+AssertEq(Row("BandBP3 Output")[2], "BandExp3 Input", "band-pass -> expander")
+AssertEq(Row("BandBP3 Output")[3], "BandMix3 Input 2", "band-pass -> inverted mixer input")
+AssertEq(Row("BandExp3 Output")[2], "BandMix3 Input 3", "expanded band -> mixer")
+AssertEq(Row("BandMix3 Output 1")[2], "BandBP4 Input", "stages in series")
+AssertEq(Row("BandMix6 Output 1")[2], "OutGain Input", "last stage -> output gain")
 AssertEq(Row("OutGain Output")[2], "Mic Out", "mic out")
 AssertEq(Row("Sine Output")[2], "TestGain Input", "sine through test gain")
 AssertEq(Row("TestGain Output")[2], "Test Signal Out", "test signal out")
@@ -76,7 +82,12 @@ AssertEq(Controls.PromptYes.IsInvisible, true, "yes hidden")
 AssertEq(Controls.GainOk.Boolean, false, "gain not checked")
 AssertEq(TestGain.mute.Boolean, true, "test muted at start")
 AssertEq(Controls.TestLevel.Value, -20, "default test gain")
-AssertEq(Exp.threshold.Value, DefaultSpeech - 22, "Medium threshold from the default speech level")
+AssertEq(BandExp3["threshold.level"].Value, AppliedSettings.bands[3].threshold, "band threshold written")
+AssertEq(BandMix2["input.2.invert"].Boolean, true, "stage mixer: band input inverted")
+AssertEq(BandMix2["input.1.invert"].Boolean, false, "stage mixer: dry not inverted")
+AssertEq(BandMix2["input.3.mute"].Boolean, false, "stage mixer: expanded band open")
+AssertEq(BandBP4.frequency.Value, 1000, "band 4 centred on 1 kHz")
+AssertEq(BandBP4.bandwidth.Value, BandBw, "octave-wide band")
 AssertEq(StatusCode, 1, "default values until tested: " .. Controls.Status.String)
 
 --*** graph + readout ***
@@ -101,6 +112,13 @@ Mock.Press(Controls.Rta, true)
 Near(CurveDb({active = true, hpf = 80, eq = {}}, 80), -3, 0.1, "HPF -3 dB at its corner")
 Near(CurveDb({active = true, hpf = 20, eq = {{f = 1000, gain = -6, bw = 0.33}}}, 1000), -6, 0.2, "bell depth at centre")
 AssertEq(CurveDb({active = false}, 100), 0, "bypass draws flat")
+BandExp2["applied.gain"].Value = -9
+Mock.Advance(0.3)
+AssertEq(BandCut[2], -9, "band 2 live cut read from its expander")
+Assert(Controls.Graph.Legend:find("#E06A5A", 1, true) ~= nil, "live band cut drawn")
+BandExp2["applied.gain"].Value = 0
+Mock.Advance(0.3)
+AssertEq(BandCut[2], 0, "cut released")
 
 --*** pure functions ***
 local ok, text, d = GainVerdict(40, -30, -20)
@@ -244,6 +262,9 @@ for i, f in ipairs(Bands) do
   Near(Controls.BandRT[i].Value, Room.rt[f], Room.rt[f] * 0.15, "RT60 " .. f .. " Hz")
 end
 Near(Controls.RT60.Value, 0.5, 0.06, "speech RT60")
+Assert(AppliedSettings.bands[2].depth > AppliedSettings.bands[6].depth, "long 250 Hz band gets more depth than 4 kHz")
+Assert(AppliedSettings.bands[2].release > AppliedSettings.bands[6].release, "long band gets a longer release")
+Assert(Controls.Applied.String:find("6-band expander", 1, true), "applied text names the bands: " .. Controls.Applied.String)
 Mock.Press(Controls.LaunchTest)
 AssertEq(Controls.Measuring.Boolean, false, "second launch refused without a new calibration")
 AssertEq(Controls.Grade.String, "Good", "grade Good")
@@ -268,7 +289,8 @@ AssertEq(Peq["bypass.1"].Boolean, false, "EQ band 1 on")
 local medCut = Peq["gain.1"].Value
 Mock.Press(Controls.Reduction, "High")
 Assert(Peq["gain.1"].Value < medCut, "High cuts deeper")
-AssertEq(Exp.ratio.Value, 4, "High ratio")
+AssertEq(BandExp1.ratio.Value, 4, "High ratio on every band")
+AssertEq(BandExp6.ratio.Value, 4, "High ratio band 6")
 Mock.Press(Controls.Reduction, "Low")
 Assert(Peq["gain.1"].Value > medCut, "Low cuts less")
 AssertEq(Hpf.frequency.Value, 60, "Low HPF")
@@ -279,14 +301,18 @@ Assert(Controls.Applied.String:find("^Low: HPF 60 Hz | EQ"), "applied text: " ..
 
 --*** Bypass ***
 Mock.Press(Controls.Bypass, true)
-AssertEq(Exp.bypass.Boolean, true, "bypass: expander off")
+AssertEq(BandExp1.bypass.Boolean, true, "bypass: band expanders off")
+AssertEq(BandMix1["input.2.mute"].Boolean, true, "bypass: band path closed")
+AssertEq(BandMix1["input.3.mute"].Boolean, true, "bypass: expanded band closed")
+AssertEq(BandMix1["input.1.mute"].Boolean, false, "bypass: dry open")
 AssertEq(Peq.bypass.Boolean, true, "bypass: EQ off")
 AssertEq(Hpf.bypass.Boolean, true, "bypass: HPF off")
 AssertEq(Peq["gain.1"].Value, 0, "bypass: EQ gains flat")
 AssertEq(Controls.Reduction.String, "Low", "bypass keeps the selection")
 Assert(Controls.Applied.String:find("^Bypass"), "applied says bypass")
 Mock.Press(Controls.Bypass, false)
-AssertEq(Exp.bypass.Boolean, false, "unbypass: expander on")
+AssertEq(BandExp1.bypass.Boolean, false, "unbypass: band expanders on")
+AssertEq(BandMix1["input.3.mute"].Boolean, false, "unbypass: expanded band open")
 Assert(Peq["gain.1"].Value < 0, "unbypass: cuts back")
 
 --*** speech tracking ***
@@ -294,7 +320,8 @@ Mock.Press(Controls.Reduction, "High")
 Room.talk = -22
 Mock.Advance(30)
 Near(Controls.SpeechLevel.Value, -22, 1.5, "speech level follows the talker")
-Near(Exp.threshold.Value, Controls.SpeechLevel.Value - 15, 1.01, "High threshold 15 below speech")
+Near(BandSpeech[3] or -999, Controls.SpeechLevel.Value - 8, 2, "band speech level tracked from the detector")
+Near(BandExp3["threshold.level"].Value, BandSpeech[3] - 15, 1.01, "High band threshold 15 below that band's speech")
 Room.talk = nil
 
 local function Recal()

@@ -22,7 +22,7 @@ end
 --*** fallback meter name + missing expander release ***
 Load({meterName = "meter.1", noRelease = true})
 AssertEq(StatusCode, 1, "missing release -> compromised")
-Assert(Controls.Status.String:find("Exp.release not found", 1, true), "names it: " .. Controls.Status.String)
+Assert(Controls.Status.String:find("BandExp1.release not found", 1, true), "names it: " .. Controls.Status.String)
 Mock.Press(Controls.Calibrate)
 Mock.Press(Controls.PromptYes)
 Mock.Advance(6)
@@ -32,7 +32,7 @@ Mock.Press(Controls.LaunchTest)
 Mock.Advance(40)
 AssertEq(Controls.Grade.String, "Good", "test works: " .. Controls.Status.String)
 AssertEq(StatusCode, 1, "still compromised after a good test")
-Assert(Controls.Status.String:find("Exp.release not found", 1, true), "still named: " .. Controls.Status.String)
+Assert(Controls.Status.String:find("BandExp1.release not found", 1, true), "still named: " .. Controls.Status.String)
 
 --*** missing test mute: fault, nothing plays ***
 Load({noTestMute = true})
@@ -79,16 +79,15 @@ AssertEq(TestGain.mute.Boolean, true, "test stays muted")
 Load({expNames = {"detector.threshold", "ratio", "attack", "gate.hold", "release", "range", "bypass"}})
 AssertEq(StatusCode, 1, "default values only: " .. Controls.Status.String)
 Assert(not Controls.Status.String:find("not found", 1, true), "keyword search found them: " .. Controls.Status.String)
-AssertEq(Exp["detector.threshold"].Value, DefaultSpeech - 22, "threshold written to detector.threshold")
-Assert(Exp["gate.hold"].Value > 0, "hold written to gate.hold")
-Assert(math.abs(Exp["detector.threshold"].Value - Exp["gate.hold"].Value) > 1, "hold did not land on threshold")
+AssertEq(BandExp1["detector.threshold"].Value, AppliedSettings.bands[1].threshold, "threshold written to detector.threshold")
+AssertEq(BandExp1["gate.hold"].Value, 0, "hold is optional: never written, and never lands on threshold")
 
 --*** 2.2: the real Designer 10.5 expander (threshold.level, depth, no hold): not compromised, and the hold
 -- search never lands on threshold.level ***
 Load({expNames = {"threshold.level", "ratio", "attack", "release", "depth", "soft.knee", "detector.level", "bypass"}})
 Assert(not Controls.Status.String:find("Check DspNames", 1, true), "nothing missing: " .. Controls.Status.String)
-AssertEq(Exp["threshold.level"].Value, DefaultSpeech - 22, "threshold untouched by the hold search")
-Assert(Exp.depth.Value >= 3, "depth written")
+AssertEq(BandExp1["threshold.level"].Value, AppliedSettings.bands[1].threshold, "threshold written")
+Assert(BandExp1.depth.Value >= 3, "depth written")
 
 --*** 2.2: the dump keeps only the block's own names (10.5 returned the whole plugin) ***
 AssertEq(ForeignName("AMeter.rms.1"), true, "other block dropped")
@@ -98,9 +97,9 @@ AssertEq(ForeignName("script.status"), true, "script control dropped")
 AssertEq(ForeignName("threshold.level"), false, "expander name kept")
 
 --*** 2.1: value outside the block's range is clamped, not "rejected" ***
-Load({ranges = {["Exp.attack"] = {0.005, 0.2}, ["Exp.threshold"] = {-80, 0}}})
+Load({ranges = {["BandExp1.attack"] = {0.01, 0.2}, ["BandExp1.threshold.level"] = {-80, 0}}})
 Assert(not Controls.Status.String:find("rejected", 1, true), "no rejected value: " .. Controls.Status.String)
-AssertEq(Exp.attack.Value, 0.005, "attack clamped to the block minimum")
+AssertEq(BandExp1.attack.Value, 0.01, "attack clamped to the block minimum")
 
 --*** 2.1: meters set to their fastest response ***
 Load({meterTime = "rms.response.time"})
