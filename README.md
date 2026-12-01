@@ -1,4 +1,4 @@
-# Vivo~Dereverb 2.1.0.0
+# Vivo~Dereverb 2.3.0.0
 
 Q-SYS plugin for mic room tuning. A sine test played in the room finds the **reverberant frequencies** and the
 **reverb time per band**, grades the room's acoustics (**Poor / Fair / Good / Excellent**), and processes the mic
@@ -17,7 +17,7 @@ remove reverb from inside a word.
    - "Too quiet even at full Test Output Gain: raise the amplifier/speaker level"
    - **"Gain set within threshold"** (the Gain OK LED lights)
    Adjust **Test Output Gain** and calibrate again until it passes.
-4. Press **Launch Test**. It only runs after a passing calibration at the current Test Output Gain. It takes about
+4. Press **Launch Test**. It stays disabled until a calibration passes at the current Test Output Gain, and a finished test needs a new calibration before the next one. It takes about
    35 s with 2 passes. Mic Out is muted during the test (the Mute Mic While Testing toggle, on by default).
 5. Read **Room Acoustics**: Grade, Speech RT60, RT60 per band, Problem Frequencies.
 6. Choose **Reduction** (drop-down Low / Medium / High). Use **Bypass** to compare with the dry mic.
@@ -29,7 +29,7 @@ remove reverb from inside a word.
      curve on a 1/12-octave grid. Passes alternate up and down so the meter's lag cancels out.
   2. A 1 s tone at each octave (125, 250, 500, 1k, 2k, 4k), cut off hard, and the decay timed (T20, shorter in noisy
      rooms) for the RT60 per band.
-- **Results:** median per band over the passes. **Speech RT60** = mean of 500 Hz, 1 kHz and 2 kHz.
+- **Results:** median per band over the passes. **Speech RT60** = median of 500 Hz, 1 kHz and 2 kHz.
   **Grade:** Excellent up to 0.4 s, Good up to 0.6 s, Fair up to 0.9 s, otherwise Poor.
 - **Problem frequencies** (up to 4):
   - response peaks at least 3 dB above the 1-octave average, scored higher where that band also rings long
@@ -70,6 +70,30 @@ Status codes:
 - **0** OK
 - **1** compromised: default values, a failed or cancelled test, meter-limited, or a missing or rejected control
 - **2** fault: the analysis meter, band-pass, sine or test-gain mute is missing (testing is blocked)
+
+## 2.3.0.0 changes
+- **Launch Test is disabled** until a calibration passes at the current Test Output Gain. Changing the gain disables
+  it again.
+- A test that runs to the end **uses up the calibration**: Gain OK goes off, Gain Check says "Test finished:
+  Calibrate before the next test", and Launch Test is disabled again. A cancelled or faulted test keeps the
+  calibration.
+- Calibrate and Launch Test are both disabled while a calibration or test is running.
+- Expander threshold is held to -60..0 dB (the 10.5 block's range is -60..20), and Bypass writes -60. This stops
+  the "outside -60..20" debug lines.
+
+## 2.2.0.0 changes (from the first Designer 10.5 test of 2.1)
+- Two pages. **Main**: Reduction, Bypass, Room grade, Speech level, Mic meter, Applied, Status. **Setup**: Calibrate,
+  Launch Test, Gain check, Test Output Gain, Passes, Mute Mic While Testing, and all the Room Acoustics results.
+- Expander names confirmed: `threshold.level`, `ratio`, `attack` (0.005-0.1 s), `release`, `depth`, `soft.knee`,
+  `detector.level`, `bypass`. It has **no hold** control, so hold is optional now. Before, "Exp.hold not found" kept
+  Status at Compromised. Attack is written as 5 ms, the block's fastest.
+- Meters: `response.time` exists on the level meters, and setting it fixed the meter limit (RT60s went from about
+  4.2 s on every band to 0.5-1.4 s).
+- **Speech RT60** is now the median of 500 Hz, 1 kHz and 2 kHz, not the mean. In that test 1 kHz read 4.6 and 8.0 s
+  while the other bands read 0.5-1.4 s, and the mean (2.74 s) set the grade by itself.
+- A band that rings more than 2.5x the median of the other bands is named in Status, with each pass's value, as a
+  likely feedback path from the mic to the speakers or a steady noise. Status stays Compromised until a clean test.
+- The control dump lists only the block's own controls (10.5 returned the whole plugin for a component handle).
 
 ## 2.1.0.0 changes
 - Layout uses the native light Q-SYS look: Designer ignored the dark panel fill and label colours (black text on
@@ -113,6 +137,6 @@ MEDIUM (two-way door, one room, in the mic path).
 ## Tests
 ```
 cd tests
-py <KIT>/tools/run_test.py Dereverb_test.lua          # 154 checks, simulated room (160 Hz mode, long 250 Hz band)
-py <KIT>/tools/run_test.py Dereverb_safety_test.lua   # 30 checks: missing names, keyword search, range clamp, fast meters, safety faults
+py <KIT>/tools/run_test.py Dereverb_test.lua          # 191 checks, simulated room (160 Hz mode, long 250 Hz band)
+py <KIT>/tools/run_test.py Dereverb_safety_test.lua   # 36 checks: real 10.5 expander names, dump filter, missing names, keyword search, range clamp, fast meters, safety faults
 ```

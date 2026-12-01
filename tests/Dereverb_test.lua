@@ -33,7 +33,26 @@ local names = {}
 for _, c in ipairs(GetControls(props)) do names[c.Name] = c end
 AssertEq(names.ReductionSelect, nil, "no reduction buttons")
 Assert(names.Bypass ~= nil and names.Bypass.ButtonType == "Toggle", "bypass toggle")
-local layout = GetControlLayout(props)
+-- two pages: Main (processing + grade) and Setup (test + results); every control is on at least one
+AssertEq(#GetPages(props), 2, "two pages")
+AssertEq(GetPages(props)[1].name, "Main", "page 1 Main")
+AssertEq(GetPages(props)[2].name, "Setup", "page 2 Setup")
+props.page_index = {Value = 1}
+local main = GetControlLayout(props)
+props.page_index = {Value = 2}
+local setup = GetControlLayout(props)
+props.page_index = nil
+for _, n in ipairs({"Reduction", "Bypass", "Grade", "Applied", "Status"}) do
+  Assert(main[n] ~= nil, "Main has " .. n)
+end
+for _, n in ipairs({"Calibrate", "LaunchTest", "TestLevel", "BandRT 1", "RT60", "Status"}) do
+  Assert(setup[n] ~= nil, "Setup has " .. n)
+end
+AssertEq(main.LaunchTest, nil, "no test controls on Main")
+AssertEq(setup.Reduction, nil, "no Reduction on Setup")
+local layout = {}
+for k, v in pairs(main) do layout[k] = v end
+for k, v in pairs(setup) do layout[k] = v end
 for n, c in pairs(names) do
   if (c.Count or 1) > 1 then
     for i = 1, c.Count do Assert(layout[n .. " " .. i] ~= nil, "layout " .. n .. " " .. i) end
@@ -71,6 +90,11 @@ Assert(text:find("lower Test Output Gain by 25 dB", 1, true), "lower text: " .. 
 ok, text, d = GainVerdict(50, -2, -10)
 AssertEq(ok, false, "hot mic")
 Assert(text:find("Too hot", 1, true), "hot text")
+AssertEq(SpeechRt({0.5, 1.0, 0.68, 4.62, 1.12, 1.43}), 1.12, "speech RT60 is the median: one bad band can't set it")
+local sus = SuspectBands({0.55, 1.01, 0.78, 6.29, 1.14, 1.12})
+AssertEq(#sus, 1, "one suspect band")
+AssertEq(sus[1], 4, "1 kHz is the suspect")
+AssertEq(#SuspectBands({0.7, 1.1, 0.55, 0.5, 0.45, 0.4}), 0, "normal room: no suspect band")
 AssertEq(GradeFor(0.35), "Excellent", "grade excellent")
 AssertEq(GradeFor(0.6), "Good", "grade good at limit")
 AssertEq(GradeFor(0.75), "Fair", "grade fair")
@@ -104,6 +128,8 @@ AssertEq(FreqText(160), "160 Hz", "freq text Hz")
 AssertEq(FreqText(2000), "2 kHz", "freq text kHz")
 
 --*** Launch before calibration ***
+AssertEq(Controls.LaunchTest.IsDisabled, true, "Launch Test disabled at start")
+AssertEq(Controls.Calibrate.IsDisabled, false, "Calibrate enabled at start")
 Mock.Press(Controls.LaunchTest)
 AssertEq(Controls.Measuring.Boolean, false, "launch refused before calibration")
 Assert(Controls.Status.String:find("Calibrate first", 1, true), "says calibrate first")
@@ -125,6 +151,8 @@ Mock.Press(Controls.Calibrate)
 Mock.Press(Controls.PromptYes)
 AssertEq(Controls.PromptYes.IsInvisible, true, "prompt hidden after yes")
 AssertEq(Controls.Measuring.Boolean, true, "calibrating")
+AssertEq(Controls.Calibrate.IsDisabled, true, "Calibrate disabled while calibrating")
+AssertEq(Controls.LaunchTest.IsDisabled, true, "Launch Test disabled while calibrating")
 Mock.Advance(1)
 AssertEq(Sine.frequency.Value, 1000, "1 kHz calibration tone")
 AssertEq(Abp.frequency.Value, 1000, "band-pass on 1 kHz")
@@ -133,6 +161,7 @@ AssertEq(Controls.Measuring.Boolean, false, "calibration done")
 AssertEq(Controls.GainOk.Boolean, false, "too quiet -> not OK")
 Assert(Controls.GainCheck.String:find("raise Test Output Gain by", 1, true), "tells the tech to raise: " .. Controls.GainCheck.String)
 AssertEq(TestGain.mute.Boolean, true, "muted after calibration")
+AssertEq(Controls.LaunchTest.IsDisabled, true, "Launch Test still disabled after a failed calibration")
 Mock.Press(Controls.LaunchTest)
 AssertEq(Controls.Measuring.Boolean, false, "launch refused after a failed calibration")
 
@@ -142,12 +171,15 @@ Mock.Press(Controls.Calibrate)
 Mock.Press(Controls.PromptYes)
 Mock.Advance(6)
 AssertEq(Controls.GainOk.Boolean, true, "gain OK: " .. Controls.GainCheck.String)
+AssertEq(Controls.LaunchTest.IsDisabled, false, "Launch Test enabled after a passing calibration")
+AssertEq(Controls.Calibrate.IsDisabled, false, "Calibrate enabled again")
 Assert(Controls.GainCheck.String:find("Gain set within threshold", 1, true), "within threshold text")
 Near(Controls.NoiseFloor.Value, -70, 1, "broadband noise floor")
 
 --*** changing the gain after calibration needs a new calibration ***
 Mock.Press(Controls.TestLevel, -15)
 AssertEq(Controls.GainOk.Boolean, false, "gain change clears OK")
+AssertEq(Controls.LaunchTest.IsDisabled, true, "gain change disables Launch Test")
 Mock.Press(Controls.LaunchTest)
 AssertEq(Controls.Measuring.Boolean, false, "launch refused after a gain change")
 Mock.Press(Controls.TestLevel, -20)
@@ -159,6 +191,8 @@ AssertEq(Controls.GainOk.Boolean, true, "recalibrated")
 --*** full test ***
 Mock.Press(Controls.LaunchTest)
 AssertEq(Controls.Measuring.Boolean, true, "testing")
+AssertEq(Controls.LaunchTest.IsDisabled, true, "Launch Test disabled while testing")
+AssertEq(Controls.Calibrate.IsDisabled, true, "Calibrate disabled while testing")
 AssertEq(OutGain.mute.Boolean, true, "mic out muted while testing")
 Mock.Advance(#Bands * FloorTime + 1.5) -- into the first sweep
 local f1 = Sine.frequency.Value
@@ -169,11 +203,17 @@ AssertEq(Abp.frequency.Value, f2, "band-pass follows the sweep")
 AssertEq(TestGain.mute.Boolean, false, "sine playing")
 Mock.Advance(60)
 AssertEq(Controls.Measuring.Boolean, false, "test finished")
+AssertEq(Controls.LaunchTest.IsDisabled, true, "a finished test disables Launch Test")
+AssertEq(Controls.GainOk.Boolean, false, "a finished test clears Gain OK")
+Assert(Controls.GainCheck.String:find("Calibrate before the next test", 1, true), "asks for a new calibration")
+AssertEq(Controls.Calibrate.IsDisabled, false, "Calibrate enabled after the test")
 AssertEq(StatusCode, 0, "status OK: " .. Controls.Status.String)
 for i, f in ipairs(Bands) do
   Near(Controls.BandRT[i].Value, Room.rt[f], Room.rt[f] * 0.15, "RT60 " .. f .. " Hz")
 end
 Near(Controls.RT60.Value, 0.5, 0.06, "speech RT60")
+Mock.Press(Controls.LaunchTest)
+AssertEq(Controls.Measuring.Boolean, false, "second launch refused without a new calibration")
 AssertEq(Controls.Grade.String, "Good", "grade Good")
 Assert(Controls.MeterLimit.Value < 0.3, "meter limit small (got " .. Controls.MeterLimit.Value .. ")")
 local found160, found250 = false, false
@@ -225,8 +265,16 @@ Near(Controls.SpeechLevel.Value, -22, 1.5, "speech level follows the talker")
 Near(Exp.threshold.Value, Controls.SpeechLevel.Value - 15, 1.01, "High threshold 15 below speech")
 Room.talk = nil
 
---*** cancel mid-test ***
+local function Recal()
+  Mock.Press(Controls.Calibrate)
+  Mock.Press(Controls.PromptYes)
+  Mock.Advance(6)
+  AssertEq(Controls.LaunchTest.IsDisabled, false, "recalibrated: Launch Test enabled")
+end
+
+--*** cancel mid-test keeps the calibration ***
 local rt250 = Controls.BandRT[2].Value
+Recal()
 Mock.Press(Controls.LaunchTest)
 Mock.Advance(6)
 Mock.Press(Controls.Cancel)
@@ -235,6 +283,7 @@ AssertEq(TestGain.mute.Boolean, true, "cancel mutes test")
 AssertEq(OutGain.mute.Boolean, false, "cancel unmutes mic")
 Assert(Controls.Status.String:find("cancelled", 1, true), "cancel text")
 AssertEq(Controls.BandRT[2].Value, rt250, "cancel keeps results")
+AssertEq(Controls.LaunchTest.IsDisabled, false, "a cancelled test keeps the calibration")
 
 --*** a poor room ***
 for f, _ in pairs(Room.rt) do Room.rt[f] = 1.4 end

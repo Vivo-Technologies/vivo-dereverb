@@ -1,4 +1,4 @@
--- Vivo~Dereverb  2.1.0.0
+-- Vivo~Dereverb  2.3.0.0
 -- Auth: PM   Client: Vivo (internal)   Date: 12/01/26
 -- Purpose: room tuning for a mic. A sine test finds the room's reverberant frequencies and reverb time,
 --          grades the room, and applies EQ cuts + reverb tail reduction to the mic (Low / Medium / High).
@@ -22,8 +22,8 @@
 -- @components: Hpf, Peq, Exp, Meter, Abp, AMeter, LoopMeter, OutGain, TestGain, Sine (embedded)
 
 PluginInfo = {
-  Name = "Vivo~Dereverb v2.1.0.0",
-  Version = "2.1.0.0",
+  Name = "Vivo~Dereverb v2.3.0.0",
+  Version = "2.3.0.0",
   Id = "cd00b8ff-eb70-447f-bf7e-aa343c048724",
   Author = "Pierce Mims (Vivo Technologies)",
   Manufacturer = "Vivo Technologies",
@@ -121,14 +121,19 @@ function GetControls(props)
   return c
 end
 
+function GetPages(props)
+  return {{name = "Main"}, {name = "Setup"}}
+end
+
 function GetControlLayout(props)
   -- Native light look. Designer 10.5 (first test of 2.0) ignored GroupBox Fill and Label Color as text colour,
   -- and drew Header text light grey on the light panel, so labels use the default dark text, sections are
   -- titled GroupBoxes and no text box colours are set (text boxes ignore them, see the Dynamic EQ notes).
+  -- Page 1 Main: Reduction / Bypass and the result. Page 2 Setup: calibration, the room test and its results.
+  local page = (props["page_index"] and props["page_index"].Value) or 1
   local layout = {}
   local graphics = {}
   local W = 500
-  local H = 532
   local function Label(text, x, y, w, align, bold)
     table.insert(graphics, {Type = "Label", Text = text, Position = {x, y}, Size = {w, 18}, FontSize = 10,
       IsBold = bold or false, HTextAlign = align or "Right"})
@@ -141,78 +146,95 @@ function GetControlLayout(props)
     layout[name] = {PrettyName = pretty, Style = "Text", IsReadOnly = true, Position = {x, y}, Size = {w or 74, 22},
       FontSize = 10}
   end
-  local function Btn(name, pretty, legend, style, x, y, w, color)
+  local function Btn(name, pretty, legend, style, x, y, w, color, h)
     layout[name] = {PrettyName = pretty, Style = "Button", ButtonStyle = style, Legend = legend, Position = {x, y},
-      Size = {w, 24}, Color = color, FontSize = 10}
+      Size = {w, h or 24}, Color = color, FontSize = 10}
   end
-  table.insert(graphics, {Type = "GroupBox", StrokeWidth = 0, CornerRadius = 8, Position = {0, 0}, Size = {W, H}})
-  Label("ROOM TUNING / DEREVERB", 12, 8, 300, "Left", true)
-  Label("Vivo", W - 112, 8, 100, "Right")
-
-  -- mic processing
-  Section("Mic Processing", 34, 104)
-  Label("Reduction", 16, 57, 70)
-  layout["Reduction"] = {PrettyName = "Processing~Reduction", Style = "ComboBox", Position = {92, 55}, Size = {110, 22},
-    FontSize = 10}
-  Btn("Bypass", "Processing~Bypass", "Bypass", "Toggle", 210, 54, 80, {200, 60, 60})
-  Label("Speech level", 300, 57, 92)
-  Field("SpeechLevel", "Processing~Speech Level", W - 98, 55)
-  layout["Applied"] = {PrettyName = "Processing~Applied", Style = "Text", IsReadOnly = true, Position = {16, 86},
-    Size = {W - 32, 44}, FontSize = 10, WordWrap = true}
-
-  -- room test (Mic level meter down the right side)
-  Section("Room Test", 146, 168)
+  local function Panel(h)
+    table.insert(graphics, {Type = "GroupBox", StrokeWidth = 0, CornerRadius = 8, Position = {0, 0}, Size = {W, h}})
+    Label("ROOM TUNING / DEREVERB", 12, 8, 300, "Left", true)
+    Label("Vivo", W - 112, 8, 100, "Right")
+  end
+  local function GradeBox(x, y, w, h, size)
+    layout["Grade"] = {PrettyName = "Results~Grade", Style = "Text", IsReadOnly = true, Position = {x, y},
+      Size = {w, h}, FontSize = size, IsBold = true, HTextAlign = "Center"}
+  end
+  local function MicMeter(x, y, h)
+    layout["MicLevel"] = {PrettyName = "Test~Mic Level", Style = "Meter", MeterStyle = "Level", ShowTextbox = false,
+      Position = {x, y}, Size = {20, h}}
+    Label("Mic", x - 10, y + h + 2, 40, "Center")
+  end
+  local function StatusBox(y)
+    layout["Status"] = {PrettyName = "Status", Style = "Text", Position = {6, y}, Size = {W - 12, 40}, FontSize = 10,
+      WordWrap = true}
+  end
   local xm = W - 40
-  Btn("Calibrate", "Test~Calibrate", "Calibrate", "Trigger", 16, 168, 90)
-  Btn("LaunchTest", "Test~Launch Test", "Launch Test", "Trigger", 112, 168, 100, {0, 160, 120})
-  Btn("Cancel", "Test~Cancel", "Cancel", "Trigger", 218, 168, 70)
-  layout["Measuring"] = {PrettyName = "Test~Measuring", Style = "Led", Position = {298, 172}, Size = {16, 16},
+
+  if page == 1 then
+    Panel(240)
+    Section("Mic Processing", 34, 150)
+    Label("Reduction", 16, 60, 70)
+    layout["Reduction"] = {PrettyName = "Processing~Reduction", Style = "ComboBox", Position = {92, 56},
+      Size = {130, 26}, FontSize = 11}
+    Btn("Bypass", "Processing~Bypass", "Bypass", "Toggle", 232, 56, 100, {200, 60, 60}, 26)
+    MicMeter(xm, 56, 104)
+    Label("Room grade", 16, 96, 70)
+    GradeBox(92, 92, 130, 26, 12)
+    Label("Speech level", 232, 96, 100, "Left")
+    Field("SpeechLevel", "Processing~Speech Level", 330, 94)
+    layout["Applied"] = {PrettyName = "Processing~Applied", Style = "Text", IsReadOnly = true, Position = {16, 128},
+      Size = {xm - 26, 44}, FontSize = 10, WordWrap = true}
+    StatusBox(192)
+    return layout, graphics
+  end
+
+  -- page 2: Setup
+  Panel(420)
+  Section("Room Test", 34, 168)
+  Btn("Calibrate", "Test~Calibrate", "Calibrate", "Trigger", 16, 56, 90)
+  Btn("LaunchTest", "Test~Launch Test", "Launch Test", "Trigger", 112, 56, 100, {0, 160, 120})
+  Btn("Cancel", "Test~Cancel", "Cancel", "Trigger", 218, 56, 70)
+  layout["Measuring"] = {PrettyName = "Test~Measuring", Style = "Led", Position = {298, 60}, Size = {16, 16},
     Color = {255, 160, 0}}
-  Label("Testing", 318, 171, 60, "Left")
-  layout["MicLevel"] = {PrettyName = "Test~Mic Level", Style = "Meter", MeterStyle = "Level", ShowTextbox = false,
-    Position = {xm, 166}, Size = {20, 122}}
-  Label("Mic", xm - 10, 290, 40, "Center")
+  Label("Testing", 318, 59, 60, "Left")
+  MicMeter(xm, 54, 122)
   -- prompt row: hidden at run time until Calibrate is pressed
-  layout["PromptText"] = {PrettyName = "Test~Prompt", Style = "Text", IsReadOnly = true, Position = {16, 198},
+  layout["PromptText"] = {PrettyName = "Test~Prompt", Style = "Text", IsReadOnly = true, Position = {16, 86},
     Size = {272, 24}, FontSize = 10, WordWrap = true}
-  Btn("PromptYes", "Test~Prompt Yes", "Yes", "Trigger", 296, 198, 56, {0, 160, 120})
-  Btn("PromptCancel", "Test~Prompt Cancel", "Cancel", "Trigger", 358, 198, 64)
-  Label("Gain check", 16, 236, 80)
-  layout["GainOk"] = {PrettyName = "Test~Gain OK", Style = "Led", Position = {102, 237}, Size = {16, 16},
+  Btn("PromptYes", "Test~Prompt Yes", "Yes", "Trigger", 296, 86, 56, {0, 160, 120})
+  Btn("PromptCancel", "Test~Prompt Cancel", "Cancel", "Trigger", 358, 86, 64)
+  Label("Gain check", 16, 124, 80)
+  layout["GainOk"] = {PrettyName = "Test~Gain OK", Style = "Led", Position = {102, 125}, Size = {16, 16},
     Color = {0, 200, 0}}
-  layout["GainCheck"] = {PrettyName = "Test~Gain Check", Style = "Text", IsReadOnly = true, Position = {124, 228},
+  layout["GainCheck"] = {PrettyName = "Test~Gain Check", Style = "Text", IsReadOnly = true, Position = {124, 116},
     Size = {xm - 134, 36}, FontSize = 10, WordWrap = true}
-  Label("Test Output Gain", 16, 275, 104)
-  layout["TestLevel"] = {PrettyName = "Test~Test Output Gain", Style = "Text", Position = {126, 273}, Size = {70, 22},
+  Label("Test Output Gain", 16, 163, 104)
+  layout["TestLevel"] = {PrettyName = "Test~Test Output Gain", Style = "Text", Position = {126, 161}, Size = {70, 22},
     FontSize = 10}
-  Label("Passes", 202, 275, 46)
-  layout["Passes"] = {PrettyName = "Test~Passes", Style = "Text", Position = {254, 273}, Size = {40, 22}, FontSize = 10}
-  Btn("MuteMicWhileMeasuring", "Test~Mute Mic While Measuring", "Mute Mic While Testing", "Toggle", 302, 272, 140,
+  Label("Passes", 202, 163, 46)
+  layout["Passes"] = {PrettyName = "Test~Passes", Style = "Text", Position = {254, 161}, Size = {40, 22}, FontSize = 10}
+  Btn("MuteMicWhileMeasuring", "Test~Mute Mic While Measuring", "Mute Mic While Testing", "Toggle", 302, 160, 140,
     {200, 60, 60})
 
-  -- results
-  Section("Room Acoustics", 322, 156)
-  Label("Grade", 16, 347, 70)
-  layout["Grade"] = {PrettyName = "Results~Grade", Style = "Text", IsReadOnly = true, Position = {92, 343},
-    Size = {140, 26}, FontSize = 13, IsBold = true, HTextAlign = "Center"}
-  Label("Speech RT60 (s)", 250, 347, 110)
-  Field("RT60", "Results~Speech RT60", W - 98, 345)
+  Section("Room Acoustics", 210, 156)
+  Label("Grade", 16, 235, 70)
+  GradeBox(92, 231, 140, 26, 13)
+  Label("Speech RT60 (s)", 250, 235, 110)
+  Field("RT60", "Results~Speech RT60", W - 98, 233)
   for i = 1, #Bands do
     local x = 16 + (i - 1) * 79
-    Label(BandLabels[i] .. " Hz", x, 376, 72, "Center")
-    Field("BandRT " .. i, "Results~RT60 " .. BandLabels[i] .. " Hz", x, 394, 72)
+    Label(BandLabels[i] .. " Hz", x, 264, 72, "Center")
+    Field("BandRT " .. i, "Results~RT60 " .. BandLabels[i] .. " Hz", x, 282, 72)
   end
-  Label("Problem freqs", 16, 425, 90)
+  Label("Problem freqs", 16, 313, 90)
   layout["Problems"] = {PrettyName = "Results~Problem Frequencies", Style = "Text", IsReadOnly = true,
-    Position = {112, 423}, Size = {W - 128, 22}, FontSize = 10}
-  Label("Noise floor", 16, 451, 90)
-  Field("NoiseFloor", "Results~Noise Floor", 112, 449)
-  Label("Meter limit (s)", 250, 451, 110)
-  Field("MeterLimit", "Results~Meter Limit", W - 98, 449)
-  layout["AnalysisData"] = {PrettyName = "Results~Analysis Data", Style = "None", Position = {W - 20, 470}, Size = {4, 4}}
-
-  layout["Status"] = {PrettyName = "Status", Style = "Text", Position = {6, 486}, Size = {W - 12, 40}, FontSize = 10,
-    WordWrap = true}
+    Position = {112, 311}, Size = {W - 128, 22}, FontSize = 10}
+  Label("Noise floor", 16, 339, 90)
+  Field("NoiseFloor", "Results~Noise Floor", 112, 337)
+  Label("Meter limit (s)", 250, 339, 110)
+  Field("MeterLimit", "Results~Meter Limit", W - 98, 337)
+  layout["AnalysisData"] = {PrettyName = "Results~Analysis Data", Style = "None", Position = {W - 20, 358}, Size = {4, 4}}
+  StatusBox(374)
   return layout, graphics
 end
 
@@ -250,6 +272,8 @@ if Controls then
     High = {ratio = 4, range = 20, margin = 15, releaseK = 0.2, hpf = 100, eqScale = 1.5},
   }
 
+  -- Expander controls seen in the Designer 10.5 dump: threshold.level, ratio, attack (0.005-0.1 s), release, depth,
+  -- soft.knee, detector.level, input.gain, output.gain, applied.gain, bypass (no hold).
   -- control names on the embedded blocks, tried in order (%d = EQ band). Check Tools > View Component Controls
   -- Info if Status reports one missing or rejected, and fix it here.
   -- When no listed name exists, the block's own control list is searched by Keywords (whole dot/space words,
@@ -257,12 +281,12 @@ if Controls then
   DspNames = {
     meter = {"rms.1", "rms", "meter.1", "meter", "level.1", "level"},
     meterTime = {"rms.response.time", "response.time", "rms.time", "time.constant"},
-    threshold = {"threshold", "threshold.level", "gate.threshold", "expander.threshold"},
+    threshold = {"threshold.level", "threshold"},   -- Designer 10.5 dump: threshold.level
     ratio = {"ratio", "expander.ratio"},
     attack = {"attack", "attack.time", "expander.attack"},
-    hold = {"hold", "hold.time", "expander.hold"},
+    hold = {"hold", "hold.time"},                   -- optional: the 10.5 expander has none
     release = {"release", "release.time", "expander.release"},
-    range = {"range", "depth", "range.level", "floor"},
+    range = {"depth", "range"},                     -- Designer 10.5 dump: depth
     bypass = {"bypass"},
     frequency = {"frequency"},
     gain = {"gain"},
@@ -468,8 +492,29 @@ if Controls then
     return bandRt[i] + (bandRt[i + 1] - bandRt[i]) * frac
   end
 
+  -- median of 500 Hz, 1 kHz and 2 kHz, so one bad band cannot set the grade (first Designer test: 1 kHz read
+  -- 4.6 and 8.0 s while every other band was 0.5-1.4 s)
   function SpeechRt(bandRt)
-    return (bandRt[3] + bandRt[4] + bandRt[5]) / 3
+    return Median({bandRt[3], bandRt[4], bandRt[5]})
+  end
+
+  -- bands that ring far longer than the rest: a feedback path or a steady tone, not the room. Returns indexes.
+  SuspectRatio = 2.5
+  function SuspectBands(bandRt)
+    local out = {}
+    for b = 1, #bandRt do
+      local others = {}
+      for j = 1, #bandRt do
+        if j ~= b then
+          others[#others + 1] = bandRt[j]
+        end
+      end
+      local med = Median(others)
+      if med and med > 0 and bandRt[b] > SuspectRatio * med then
+        out[#out + 1] = b
+      end
+    end
+    return out
   end
 
   function GradeFor(rt)
@@ -584,14 +629,14 @@ if Controls then
   function ComputeSettings(name, bypass, rt60, floor, speech, problems)
     local p = Profiles[name] or Profiles.Medium
     if bypass then
-      return {active = false, ratio = 1, range = 0, hpf = 20, threshold = -100, attack = 0.001, hold = 0.005, release = 0.1, eq = {}}
+      return {active = false, ratio = 1, range = 0, hpf = 20, threshold = -60, attack = 0.005, hold = 0.005, release = 0.1, eq = {}}
     end
     rt60 = (rt60 and rt60 > 0) and rt60 or DefaultRT60
     floor = (floor and floor > -100) and floor or DefaultFloor
     speech = (speech and speech > -100) and speech or DefaultSpeech
     local liveness = Clamp(rt60 / 0.6, 0.75, 2)
     local threshold = math.max(speech - p.margin, floor + 6)
-    threshold = Clamp(math.min(threshold, speech - 6), -90, 0)
+    threshold = Clamp(math.min(threshold, speech - 6), -60, 0)   -- the 10.5 expander: -60..20
     local eq = {}
     for i, pr in ipairs(problems or {}) do
       eq[i] = {f = pr.f, gain = -CutFor(pr, p.eqScale), bw = pr.bw}
@@ -601,7 +646,7 @@ if Controls then
       ratio = p.ratio,
       range = Clamp(p.range * liveness, 3, 30),
       threshold = threshold,
-      attack = 0.001,
+      attack = 0.005,          -- the expander's fastest
       hold = Clamp(rt60 * 0.05, 0.005, 0.05),
       release = Clamp(rt60 * p.releaseK, 0.02, 0.5),
       hpf = p.hpf,
@@ -641,6 +686,32 @@ if Controls then
   -- the block's control names without the "Block." prefix (Designer 10.5 lists embedded controls in the plugin's
   -- own namespace as "Block.name"; a global handle lists bare names)
   BlockNames = {}
+  -- Designer 10.5: Component.GetControls(<global handle>) returned the whole plugin (other blocks as "Block.x",
+  -- the plugin's own controls, the script's controls) plus the block's bare names. Drop everything that is not
+  -- the block's.
+  ScriptNames = {code = true, reload = true, ["magic.number"] = true, ["halt.catch.fire"] = true, Disable = true}
+  function ForeignName(n)
+    if ScriptNames[n] or n:find("^log%.") or n:find("^script%.") then
+      return true
+    end
+    local first = n:match("^([^%.]+)%.")
+    for _, c in ipairs(GetComponents(Properties)) do
+      if first == c.Name then
+        return true
+      end
+    end
+    if not PluginNames then
+      PluginNames = {}
+      for _, c in ipairs(GetControls(Properties)) do
+        PluginNames[c.Name] = true
+        for i = 1, (c.Count or 1) do
+          PluginNames[c.Name .. " " .. i] = true
+        end
+      end
+    end
+    return PluginNames[n] == true
+  end
+
   function ListBlock(block)
     if BlockNames[block] then
       return BlockNames[block]
@@ -656,7 +727,7 @@ if Controls then
         local short
         if n:sub(1, #block + 1) == block .. "." then
           short = n:sub(#block + 2)
-        elseif bare and n ~= "" then
+        elseif bare and n ~= "" and not ForeignName(n) then
           short = n
         end
         if short and not seen[short] then
@@ -787,7 +858,7 @@ if Controls then
 
   function ProbeControls()
     local need = {
-      {"Hpf", "frequency"}, {"Exp", "threshold"}, {"Exp", "ratio"}, {"Exp", "attack"}, {"Exp", "hold"},
+      {"Hpf", "frequency"}, {"Exp", "threshold"}, {"Exp", "ratio"}, {"Exp", "attack"},
       {"Exp", "release"}, {"Exp", "range"}, {"Meter", "meter"}, {"AMeter", "meter", true}, {"LoopMeter", "meter"},
       {"Abp", "frequency", true}, {"OutGain", "mute"}, {"TestGain", "gain", true}, {"TestGain", "mute", true},
       {"Sine", "frequency", true},
@@ -942,7 +1013,9 @@ if Controls then
     SetDsp("Exp", "threshold", s.threshold)
     SetDsp("Exp", "ratio", s.ratio)
     SetDsp("Exp", "attack", s.attack)
-    SetDsp("Exp", "hold", s.hold)
+    if GetCtl("Exp", "hold") then
+      SetDsp("Exp", "hold", s.hold)
+    end
     SetDsp("Exp", "release", s.release)
     SetDsp("Exp", "range", s.range)
     if GetCtl("Exp", "bypass") then
@@ -1045,6 +1118,7 @@ if Controls then
       SetDsp("OutGain", "mute", true)
     end
     Controls.Measuring.Boolean = true
+    UpdateButtons()
     Tick:Start(TickFast)
     NextStep()
   end
@@ -1159,6 +1233,7 @@ if Controls then
             Dbg(string.format("Pass %d %s: RT60 %.2f s (%s)", st.pass, FreqText(st.f), rt, info))
           else
             Seq.errors[#Seq.errors + 1] = FreqText(st.f) .. ": " .. info
+            Dbg(string.format("Pass %d %s: no RT60 (%s)", st.pass, FreqText(st.f), info))
           end
           if Seq.loopSteady then
             local lim, _, code = FitRT60(Seq.loopDecay, Seq.loopSteady, Seq.loopSteady - 60)
@@ -1177,11 +1252,31 @@ if Controls then
     end
   end
 
+  -- Launch Test only after a passing calibration at the current Test Output Gain, and never during a run;
+  -- Calibrate never during a run
+  function CalValid()
+    return CalOk and CalLevel == Controls.TestLevel.Value
+  end
+
+  function UpdateButtons()
+    Controls.LaunchTest.IsDisabled = Seq ~= nil or not CalValid()
+    Controls.Calibrate.IsDisabled = Seq ~= nil
+  end
+
+  -- a finished test uses up the calibration: the next test needs a new one
+  function ClearCalibration(text)
+    CalOk = false
+    CalLevel = nil
+    Controls.GainOk.Boolean = false
+    Controls.GainCheck.String = text
+  end
+
   function EndRun(ok, text)
     TestOff()
     SetDsp("OutGain", "mute", false)
     Controls.Measuring.Boolean = false
     Seq = nil
+    UpdateButtons()
     Tick:Start(TickIdle)
     ApplyProcessing(true)
     if ok then
@@ -1211,7 +1306,8 @@ if Controls then
       end
       return
     end
-    -- full test
+    -- full test: it ran to the end, so the calibration is used up (a cancelled or faulted test keeps it)
+    ClearCalibration("Test finished: Calibrate before the next test")
     local bandRt = {}
     local missing = {}
     for b = 1, #Bands do
@@ -1254,6 +1350,21 @@ if Controls then
     if MeterLimited then
       SetStatus(1, string.format("Room %s, speech RT60 %.2f s is an upper bound: the meter itself decays in %.2f s.%s", grade,
         speechRt, limit, MeterHint()))
+      return
+    end
+    local sus = SuspectBands(bandRt)
+    if #sus > 0 then
+      local t = {}
+      for _, b in ipairs(sus) do
+        local runs = {}
+        for _, v in ipairs(s.bandRt[b]) do
+          runs[#runs + 1] = string.format("%.2f", v)
+        end
+        t[#t + 1] = BandLabels[b] .. " Hz (" .. table.concat(runs, " / ") .. " s)"
+      end
+      SetStatus(1, string.format("Room %s, speech RT60 %.2f s. %s rings far longer than the other bands: check for a "
+        .. "feedback path from the mic to the speakers or a steady noise there, then test again.", grade, speechRt,
+        table.concat(t, ", ")))
     end
   end
 
@@ -1322,6 +1433,7 @@ if Controls then
       return
     end
     if not CalOk then
+      UpdateButtons()
       SetStatus(1, "Run Calibrate first and get \"Gain set within threshold\"")
       return
     end
@@ -1339,10 +1451,9 @@ if Controls then
   end
   Controls.TestLevel.EventHandler = function()
     if CalOk and CalLevel ~= Controls.TestLevel.Value then
-      CalOk = false
-      Controls.GainOk.Boolean = false
-      Controls.GainCheck.String = "Test Output Gain changed: Calibrate again"
+      ClearCalibration("Test Output Gain changed: Calibrate again")
     end
+    UpdateButtons()
   end
   Controls.MuteMicWhileMeasuring.EventHandler = function()
     if Seq then
@@ -1360,6 +1471,7 @@ if Controls then
     Controls.Measuring.Boolean = false
     Controls.GainOk.Boolean = false
     Controls.GainCheck.String = "Press Calibrate"
+    UpdateButtons()
     HidePrompt()
     Analysis.problems = DecodeProblems(Controls.AnalysisData.String)
     MeterLimited = Controls.MeterLimit.Value > 0 and Controls.RT60.Value > 0

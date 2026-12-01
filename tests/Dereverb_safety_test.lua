@@ -63,10 +63,19 @@ AssertEq(Exp["detector.threshold"].Value, DefaultSpeech - 22, "threshold written
 Assert(Exp["gate.hold"].Value > 0, "hold written to gate.hold")
 Assert(math.abs(Exp["detector.threshold"].Value - Exp["gate.hold"].Value) > 1, "hold did not land on threshold")
 
---*** 2.1: only-threshold block: hold stays missing (no false match on "threshold") ***
-Load({expNames = {"threshold", "ratio", "attack", "release", "range", "bypass"}})
-Assert(Controls.Status.String:find("Exp.hold not found", 1, true), "hold still missing: " .. Controls.Status.String)
-AssertEq(Exp.threshold.Value, DefaultSpeech - 22, "threshold untouched by the hold search")
+--*** 2.2: the real Designer 10.5 expander (threshold.level, depth, no hold): not compromised, and the hold
+-- search never lands on threshold.level ***
+Load({expNames = {"threshold.level", "ratio", "attack", "release", "depth", "soft.knee", "detector.level", "bypass"}})
+Assert(not Controls.Status.String:find("Check DspNames", 1, true), "nothing missing: " .. Controls.Status.String)
+AssertEq(Exp["threshold.level"].Value, DefaultSpeech - 22, "threshold untouched by the hold search")
+Assert(Exp.depth.Value >= 3, "depth written")
+
+--*** 2.2: the dump keeps only the block's own names (10.5 returned the whole plugin) ***
+AssertEq(ForeignName("AMeter.rms.1"), true, "other block dropped")
+AssertEq(ForeignName("LaunchTest"), true, "plugin control dropped")
+AssertEq(ForeignName("BandRT 3"), true, "plugin array control dropped")
+AssertEq(ForeignName("script.status"), true, "script control dropped")
+AssertEq(ForeignName("threshold.level"), false, "expander name kept")
 
 --*** 2.1: value outside the block's range is clamped, not "rejected" ***
 Load({ranges = {["Exp.attack"] = {0.005, 0.2}, ["Exp.threshold"] = {-80, 0}}})
