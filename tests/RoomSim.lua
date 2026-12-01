@@ -92,13 +92,24 @@ function DefineBlocks(opts)
     for _, n in ipairs({"frequency", "gain", "bandwidth", "bypass"}) do peq[#peq + 1] = n .. "." .. i end
   end
   Peq = Mock.DefineComponent("Peq", peq)
-  local exp = {"threshold", "ratio", "attack", "hold", "range", "bypass"}
-  if not opts.noRelease then exp[#exp + 1] = "release" end
+  local exp = opts.expNames or {"threshold", "ratio", "attack", "hold", "range", "bypass"}
+  if not opts.noRelease and not opts.expNames then exp[#exp + 1] = "release" end
   Exp = Mock.DefineComponent("Exp", exp)
   local mn = opts.meterName or "rms.1"
-  Meter = Mock.DefineComponent("Meter", {mn})
-  AMeter = Mock.DefineComponent("AMeter", opts.noAMeter and {"peak"} or {mn})
-  LoopMeter = Mock.DefineComponent("LoopMeter", {mn})
+  local function M(list)
+    if opts.meterTime then list[#list + 1] = opts.meterTime end
+    return list
+  end
+  Meter = Mock.DefineComponent("Meter", M({mn}))
+  AMeter = Mock.DefineComponent("AMeter", M(opts.noAMeter and {"peak"} or {mn}))
+  LoopMeter = Mock.DefineComponent("LoopMeter", M({mn}))
+  if opts.ranges then
+    for name, r in pairs(opts.ranges) do
+      local b, c = name:match("^(%w+)%.(.+)$")
+      rawset(_G[b][c], "MinValue", r[1])
+      rawset(_G[b][c], "MaxValue", r[2])
+    end
+  end
   Abp = Mock.DefineComponent("Abp", {"frequency"})
   OutGain = Mock.DefineComponent("OutGain", {"gain", "mute"})
   TestGain = Mock.DefineComponent("TestGain", opts.noTestMute and {"gain", "mute_missing"} or {"gain", "mute"})

@@ -55,4 +55,31 @@ Mock.Press(Controls.PromptYes)
 AssertEq(Controls.Measuring.Boolean, false, "calibration refused")
 AssertEq(TestGain.mute.Boolean, true, "test stays muted")
 
+--*** 2.1: unknown expander names found by keyword, "hold" never matches "threshold" ***
+Load({expNames = {"detector.threshold", "ratio", "attack", "gate.hold", "release", "range", "bypass"}})
+AssertEq(StatusCode, 1, "default values only: " .. Controls.Status.String)
+Assert(not Controls.Status.String:find("not found", 1, true), "keyword search found them: " .. Controls.Status.String)
+AssertEq(Exp["detector.threshold"].Value, DefaultSpeech - 22, "threshold written to detector.threshold")
+Assert(Exp["gate.hold"].Value > 0, "hold written to gate.hold")
+Assert(math.abs(Exp["detector.threshold"].Value - Exp["gate.hold"].Value) > 1, "hold did not land on threshold")
+
+--*** 2.1: only-threshold block: hold stays missing (no false match on "threshold") ***
+Load({expNames = {"threshold", "ratio", "attack", "release", "range", "bypass"}})
+Assert(Controls.Status.String:find("Exp.hold not found", 1, true), "hold still missing: " .. Controls.Status.String)
+AssertEq(Exp.threshold.Value, DefaultSpeech - 22, "threshold untouched by the hold search")
+
+--*** 2.1: value outside the block's range is clamped, not "rejected" ***
+Load({ranges = {["Exp.attack"] = {0.005, 0.2}, ["Exp.threshold"] = {-80, 0}}})
+Assert(not Controls.Status.String:find("rejected", 1, true), "no rejected value: " .. Controls.Status.String)
+AssertEq(Exp.attack.Value, 0.005, "attack clamped to the block minimum")
+
+--*** 2.1: meters set to their fastest response ***
+Load({meterTime = "rms.response.time"})
+AssertEq(AMeter["rms.response.time"].Value, MeterResponse, "analysis meter fast")
+AssertEq(LoopMeter["rms.response.time"].Value, MeterResponse, "loop meter fast")
+AssertEq(#SlowMeters, 0, "no slow meters")
+Load({})
+AssertEq(#SlowMeters, 3, "no response control -> all reported")
+Assert(MeterHint():find("AMeter controls", 1, true), "hint names the dump line")
+
 Mock.realprint(string.format("Dereverb_safety_test: %d passed, %d failed", Mock.passes, Mock.failures))

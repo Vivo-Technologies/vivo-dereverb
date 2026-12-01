@@ -1,4 +1,4 @@
-# Vivo~Dereverb 2.0.0.0
+# Vivo~Dereverb 2.1.0.0
 
 Q-SYS plugin for mic room tuning. A sine test played in the room finds the **reverberant frequencies** and the
 **reverb time per band**, grades the room's acoustics (**Poor / Fair / Good / Excellent**), and processes the mic
@@ -71,6 +71,20 @@ Status codes:
 - **1** compromised: default values, a failed or cancelled test, meter-limited, or a missing or rejected control
 - **2** fault: the analysis meter, band-pass, sine or test-gain mute is missing (testing is blocked)
 
+## 2.1.0.0 changes
+- Layout uses the native light Q-SYS look: Designer ignored the dark panel fill and label colours (black text on
+  light grey, Header titles nearly invisible). Sections are now titled group boxes on a 500 px grid, the mic meter has
+  no number box, and the Status box is 40 px tall instead of 76.
+- RT60, band RT60 and Meter Limit use the Float unit: "Seconds" showed as 00:00:04.
+- Control names: when no name in `DspNames` exists, the block's own control list is searched by whole word
+  (`Keywords`, so "hold" never matches "threshold"). Debug Output then prints `Exp.hold: using control '...'`, and
+  for anything still missing a `<Block> controls: ...` line. Put the real names into `DspNames`.
+- A value outside the block's own range (MinValue..MaxValue) is clamped instead of reported as "rejected value".
+  A value that is in range but doesn't read back still prints wrote/read/range to Debug Output (units mismatch).
+- The meters' response time (`rms.response.time` and similar) is set to 10 ms at start. First Designer test of 1.1:
+  the meter itself decayed in about 4.1 s, so every RT60 came out as about 4.2 s (meter-limited). If the meter
+  has no such control, Status says so and Debug Output prints the `AMeter controls` line to send back.
+
 ## Check on the first run in Designer (cannot be checked offline)
 1. **Control names.** The embedded block control names are not confirmed: sine `frequency`, band-pass `frequency`,
    EQ `frequency.N` / `gain.N` / `bandwidth.N` / `bypass.N`, the expander, the meters and the gains. The plugin tries
@@ -100,5 +114,5 @@ MEDIUM (two-way door, one room, in the mic path).
 ```
 cd tests
 py <KIT>/tools/run_test.py Dereverb_test.lua          # 154 checks, simulated room (160 Hz mode, long 250 Hz band)
-py <KIT>/tools/run_test.py Dereverb_safety_test.lua   # 16 checks, missing names and safety faults
+py <KIT>/tools/run_test.py Dereverb_safety_test.lua   # 30 checks: missing names, keyword search, range clamp, fast meters, safety faults
 ```
