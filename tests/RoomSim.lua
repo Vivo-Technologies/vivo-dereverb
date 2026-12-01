@@ -1,3 +1,4 @@
+Crypto = Crypto or {Base64Encode = function(s) return s end}   -- identity: the SVG stays searchable
 -- Simulated room for the Dereverb tests (dofile it after defining the embedded components, before the plugin).
 -- The room has a frequency response (mode bumps) and a reverb time per frequency. The sine plays through
 -- TestGain into the room; the analysis band-pass (Abp) on the mic passes the tone with -24 dB per octave of
@@ -114,6 +115,17 @@ function DefineBlocks(opts)
   OutGain = Mock.DefineComponent("OutGain", {"gain", "mute"})
   TestGain = Mock.DefineComponent("TestGain", opts.noTestMute and {"gain", "mute_missing"} or {"gain", "mute"})
   Sine = Mock.DefineComponent("Sine", {"frequency", "level", "mute"})
+  local sel = {"output.1.gain", "output.1.mute"}
+  for i = 1, 2 do
+    for _, k in ipairs({"mute", "gain", "output.1.mute", "output.1.gain"}) do sel[#sel + 1] = "input." .. i .. "." .. k end
+  end
+  RtaSel = Mock.DefineComponent("RtaSel", sel)
+  RtaBP = Mock.DefineComponent("RtaBP", opts.noRta and {"other"} or {"rms", "frequency"})
+  if not opts.noRta then
+    local vals = {}
+    for i = 1, 61 do vals[i] = -60 + (i % 9) end
+    rawset(RtaBP.rms, "Values", vals)
+  end
   if opts.noTestMute then
     TestGain.mute_missing.Boolean = true
     rawset(TestGain, "mute", nil)

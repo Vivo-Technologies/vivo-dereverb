@@ -1,4 +1,4 @@
-# Vivo~Dereverb 2.3.0.0
+# Vivo~Dereverb 2.5.0.0
 
 Q-SYS plugin for mic room tuning. A sine test played in the room finds the **reverberant frequencies** and the
 **reverb time per band**, grades the room's acoustics (**Poor / Fair / Good / Excellent**), and processes the mic
@@ -71,6 +71,28 @@ Status codes:
 - **1** compromised: default values, a failed or cancelled test, meter-limited, or a missing or rejected control
 - **2** fault: the analysis meter, band-pass, sine or test-gain mute is missing (testing is blocked)
 
+## 2.5.0.0 changes
+- **Graph on Main** (the same approach as Vivo~Dynamic EQ: SVG text in a button legend):
+  - a live RTA in 1/6 octave, with Pre (Mic In) or Post (processed) chosen by the **RTA** and **Post** buttons
+  - the processing curve (HPF + EQ cuts), with each cut marked and labelled
+  - the measured RT60 per octave along the top, coloured by grade
+  - while running, an orange marker at the test tone and CALIBRATING / TESTING; otherwise BYPASSED when bypassed
+- Cost per frame, measured offline: 43k Lua instructions for a full rebuild and 17k for an RTA-only frame (Dynamic
+  EQ failed at about 255k).
+- **Message** (a neutral text box) replaces the orange Status box on both pages. Status still exists with its pin and
+  code for monitoring. It is just not drawn.
+- New embedded blocks: `RtaSel` (2x1 mixer) and `RtaBP` (rta_bandpass, 61 bands). Their names are the ones
+  Designer 10.5 showed for Dynamic EQ.
+
+## 2.4.0.0 changes (code review)
+- Start-up sets the button state and hides the prompt **first**, then runs each probe step guarded, so an error can no
+  longer leave Launch Test enabled. Debug Output prints `LaunchTest disabled = true` at start.
+- The Launch Test legend reads **Calibrate First** while it is disabled, and "Testing..." during a run.
+- A run keeps the Test Output Gain it started with: calibration records the gain it actually played at.
+- A run-time error during a run stops it safely: the tone goes off, the mic comes back, and Status says so.
+- A value clamped far outside a control's range is printed (a wrong sign or units can no longer pass silently).
+- RT60 results are held to 0-10 s, the knob range. Cancelling the prompt restores the normal status text.
+
 ## 2.3.0.0 changes
 - **Launch Test is disabled** until a calibration passes at the current Test Output Gain. Changing the gain disables
   it again.
@@ -137,6 +159,7 @@ MEDIUM (two-way door, one room, in the mic path).
 ## Tests
 ```
 cd tests
-py <KIT>/tools/run_test.py Dereverb_test.lua          # 191 checks, simulated room (160 Hz mode, long 250 Hz band)
-py <KIT>/tools/run_test.py Dereverb_safety_test.lua   # 36 checks: real 10.5 expander names, dump filter, missing names, keyword search, range clamp, fast meters, safety faults
+py <KIT>/tools/run_test.py Dereverb_test.lua          # 218 checks, simulated room (160 Hz mode, long 250 Hz band)
+py <KIT>/tools/run_test.py Dereverb_draw_cost.lua     # graph cost per frame (Core execution limit)
+py <KIT>/tools/run_test.py Dereverb_safety_test.lua   # 42 checks: RTA missing, run error, real 10.5 expander names, dump filter, missing names, keyword search, range clamp, fast meters, safety faults
 ```

@@ -47,6 +47,26 @@ Assert(Controls.Status.String:find("will not play", 1, true), "says will not pla
 AssertEq(StatusCode, 2, "still fault")
 AssertEq(OutGain.mute.Boolean, false, "mic back on")
 
+--*** no RTA levels: graph says so, processing unaffected ***
+Load({noRta = true})
+Mock.Advance(0.3)
+Assert(GraphNote ~= nil and GraphNote:find("RTA levels not found", 1, true), "graph note: " .. tostring(GraphNote))
+Assert(not Controls.Status.String:find("RtaBP", 1, true), "RTA is not a status fault")
+
+--*** run-time error during a run: tone off, mic back ***
+Load({})
+Mock.Press(Controls.Calibrate)
+Mock.Press(Controls.PromptYes)
+Mock.Advance(1)
+local real = StepTick
+StepTick = function() error("boom") end
+Mock.Advance(0.1)
+StepTick = real
+AssertEq(Controls.Measuring.Boolean, false, "run stopped")
+AssertEq(TestGain.mute.Boolean, true, "tone off after an error")
+AssertEq(OutGain.mute.Boolean, false, "mic back after an error")
+Assert(Controls.Status.String:find("Internal error", 1, true), "says so: " .. Controls.Status.String)
+
 --*** missing analysis meter ***
 Load({noAMeter = true})
 AssertEq(StatusCode, 2, "no analysis meter -> fault")

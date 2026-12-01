@@ -17,7 +17,7 @@ end
 --*** design time ***
 local props = {["Debug Print"] = {Value = false}}
 AssertEq(#GetPins(props), 3, "three pins")
-AssertEq(#GetComponents(props), 10, "ten embedded blocks")
+AssertEq(#GetComponents(props), 12, "twelve embedded blocks (10 + RTA selector + RTA)")
 local function Row(src)
   for _, r in ipairs(GetWiring(props)) do
     if r[1] == src then return r end
@@ -42,10 +42,15 @@ local main = GetControlLayout(props)
 props.page_index = {Value = 2}
 local setup = GetControlLayout(props)
 props.page_index = nil
-for _, n in ipairs({"Reduction", "Bypass", "Grade", "Applied", "Status"}) do
+AssertEq(Row("RtaSel Output 1")[2], "RtaBP Input", "RTA fed by its selector")
+AssertEq(Row("Mic In")[4], "RtaSel Input 1", "RTA Pre = Mic In")
+AssertEq(Row("OutGain Output")[3], "RtaSel Input 2", "RTA Post = processed mic")
+for _, n in ipairs({"Reduction", "Bypass", "Grade", "Applied", "Message", "Graph", "Rta", "RtaPost"}) do
   Assert(main[n] ~= nil, "Main has " .. n)
 end
-for _, n in ipairs({"Calibrate", "LaunchTest", "TestLevel", "BandRT 1", "RT60", "Status"}) do
+AssertEq(main.Status, nil, "orange Status box not drawn")
+AssertEq(setup.Status.Style, "None", "orange Status box not drawn on Setup (hidden, keeps its pin)")
+for _, n in ipairs({"Calibrate", "LaunchTest", "TestLevel", "BandRT 1", "RT60", "Message"}) do
   Assert(setup[n] ~= nil, "Setup has " .. n)
 end
 AssertEq(main.LaunchTest, nil, "no test controls on Main")
@@ -73,6 +78,29 @@ AssertEq(TestGain.mute.Boolean, true, "test muted at start")
 AssertEq(Controls.TestLevel.Value, -20, "default test gain")
 AssertEq(Exp.threshold.Value, DefaultSpeech - 22, "Medium threshold from the default speech level")
 AssertEq(StatusCode, 1, "default values until tested: " .. Controls.Status.String)
+
+--*** graph + readout ***
+AssertEq(Controls.Message.String, Controls.Status.String, "Message mirrors the status text")
+AssertEq(RtaSel["input.1.mute"].Boolean, false, "RTA Pre: mic in open")
+AssertEq(RtaSel["input.2.mute"].Boolean, true, "RTA Pre: processed muted")
+Mock.Advance(0.3)
+local svg = Controls.Graph.Legend
+Assert(svg:find("<svg", 1, true) ~= nil, "graph drawn")
+Assert(svg:find("RTA PRE", 1, true) ~= nil, "RTA on by default")
+AssertEq(GraphNote, nil, "no graph problem")
+Mock.Press(Controls.RtaPost, true)
+AssertEq(RtaSel["input.1.mute"].Boolean, true, "RTA Post: mic in muted")
+AssertEq(RtaSel["input.2.mute"].Boolean, false, "RTA Post: processed open")
+Mock.Advance(0.3)
+Assert(Controls.Graph.Legend:find("RTA POST", 1, true) ~= nil, "Post label")
+Mock.Press(Controls.RtaPost, false)
+Mock.Press(Controls.Rta, false)
+Mock.Advance(0.3)
+AssertEq(Controls.Graph.Legend:find("RTA PRE", 1, true), nil, "RTA off: not drawn")
+Mock.Press(Controls.Rta, true)
+Near(CurveDb({active = true, hpf = 80, eq = {}}, 80), -3, 0.1, "HPF -3 dB at its corner")
+Near(CurveDb({active = true, hpf = 20, eq = {{f = 1000, gain = -6, bw = 0.33}}}, 1000), -6, 0.2, "bell depth at centre")
+AssertEq(CurveDb({active = false}, 100), 0, "bypass draws flat")
 
 --*** pure functions ***
 local ok, text, d = GainVerdict(40, -30, -20)
@@ -143,7 +171,7 @@ Mock.Press(Controls.PromptCancel)
 AssertEq(Controls.PromptText.IsInvisible, true, "prompt hidden after cancel")
 Mock.Advance(3)
 AssertEq(Controls.Measuring.Boolean, false, "cancel started nothing")
-Assert(Controls.Status.String:find("Calibration cancelled", 1, true), "cancel status")
+Assert(Controls.Status.String:find("default room values", 1, true), "cancel restores the normal status: " .. Controls.Status.String)
 
 --*** Calibrate: too quiet ***
 Controls.TestLevel.Value = -45
@@ -204,6 +232,10 @@ AssertEq(TestGain.mute.Boolean, false, "sine playing")
 Mock.Advance(60)
 AssertEq(Controls.Measuring.Boolean, false, "test finished")
 AssertEq(Controls.LaunchTest.IsDisabled, true, "a finished test disables Launch Test")
+Mock.Advance(0.3)
+Assert(Controls.Graph.Legend:find("0.50s", 1, true) ~= nil or Controls.Graph.Legend:find("s</text>", 1, true) ~= nil,
+  "band RT60 drawn on the graph")
+AssertEq(Controls.LaunchTest.Legend, "Calibrate First", "legend says why it is off")
 AssertEq(Controls.GainOk.Boolean, false, "a finished test clears Gain OK")
 Assert(Controls.GainCheck.String:find("Calibrate before the next test", 1, true), "asks for a new calibration")
 AssertEq(Controls.Calibrate.IsDisabled, false, "Calibrate enabled after the test")

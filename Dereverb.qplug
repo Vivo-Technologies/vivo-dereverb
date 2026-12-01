@@ -1,4 +1,4 @@
--- Vivo~Dereverb  2.3.0.0
+-- Vivo~Dereverb  2.5.0.0
 -- Auth: PM   Client: Vivo (internal)   Date: 12/01/26
 -- Purpose: room tuning for a mic. A sine test finds the room's reverberant frequencies and reverb time,
 --          grades the room, and applies EQ cuts + reverb tail reduction to the mic (Low / Medium / High).
@@ -22,8 +22,8 @@
 -- @components: Hpf, Peq, Exp, Meter, Abp, AMeter, LoopMeter, OutGain, TestGain, Sine (embedded)
 
 PluginInfo = {
-  Name = "Vivo~Dereverb v2.3.0.0",
-  Version = "2.3.0.0",
+  Name = "Vivo~Dereverb v2.5.0.0",
+  Version = "2.5.0.0",
   Id = "cd00b8ff-eb70-447f-bf7e-aa343c048724",
   Author = "Pierce Mims (Vivo Technologies)",
   Manufacturer = "Vivo Technologies",
@@ -36,6 +36,15 @@ ReductionNames = {"Low", "Medium", "High"}
 Bands = {125, 250, 500, 1000, 2000, 4000}
 BandLabels = {"125", "250", "500", "1k", "2k", "4k"}
 EqBands = 4
+RtaBands = 61            -- 1/6 octave, 20 Hz - 20 kHz
+GraphW, GraphH = 446, 210
+
+-- centre of RTA band i: 1 kHz-aligned fractional octaves from ~20 Hz (same as Vivo~Dynamic EQ)
+function RtaCenter(i, nBands)
+  local bpo = (nBands - 1) / 10
+  local i1k = 1 + 17 * bpo / 3
+  return 1000 * 2 ^ ((i - i1k) / bpo)
+end
 
 function GetColor(props)
   return {38, 70, 83}
@@ -71,16 +80,21 @@ function GetComponents(props)
     {Name = "OutGain", Type = "gain", Properties = {max_gain = 0, min_gain = -100, multi_channel_type = 1}},
     {Name = "TestGain", Type = "gain", Properties = {max_gain = 0, min_gain = -100, multi_channel_type = 1}},
     {Name = "Sine", Type = "sine", Properties = {multi_channel_type = 1}},
+    -- live RTA (as in Vivo~Dynamic EQ): selector Pre (Mic In) / Post (processed), then the RTA
+    {Name = "RtaSel", Type = "mixer", Properties = {n_inputs = 2, n_outputs = 1, label_controls = false,
+      crosspoint_mute = true, input_bank_strategy = 0, output_bank_strategy = 0}},
+    {Name = "RtaBP", Type = "rta_bandpass", Properties = {n_bands = RtaBands}},
   }
 end
 
 function GetWiring(props)
   return {
-    {"Mic In", "Hpf Input", "Abp Input"},
+    {"Mic In", "Hpf Input", "Abp Input", "RtaSel Input 1"},
     {"Hpf Output", "Peq Input"},
     {"Peq Output", "Exp Input", "Meter Input"},
     {"Exp Output", "OutGain Input"},
-    {"OutGain Output", "Mic Out"},
+    {"OutGain Output", "Mic Out", "RtaSel Input 2"},
+    {"RtaSel Output 1", "RtaBP Input"},
     {"Abp Output", "AMeter Input"},
     {"Sine Output", "TestGain Input"},
     {"TestGain Output", "Test Signal Out", "LoopMeter Input"},
@@ -118,6 +132,10 @@ function GetControls(props)
   Add({Name = "Applied", ControlType = "Indicator", IndicatorType = "Text", PinStyle = "Output"})
   Add({Name = "AnalysisData", ControlType = "Text", PinStyle = "Output"})
   Add({Name = "Status", ControlType = "Indicator", IndicatorType = "Status", PinStyle = "Output"})
+  Add({Name = "Message", ControlType = "Indicator", IndicatorType = "Text", PinStyle = "Output"})
+  Add({Name = "Rta", ControlType = "Button", ButtonType = "Toggle", DefaultValue = 1, PinStyle = "Both"})
+  Add({Name = "RtaPost", ControlType = "Button", ButtonType = "Toggle", DefaultValue = 0, PinStyle = "Both"})
+  table.insert(c, {Name = "Graph", ControlType = "Button", ButtonType = "Momentary", PinStyle = "None", UserPin = false})
   return c
 end
 
@@ -126,10 +144,10 @@ function GetPages(props)
 end
 
 function GetControlLayout(props)
-  -- Native light look. Designer 10.5 (first test of 2.0) ignored GroupBox Fill and Label Color as text colour,
-  -- and drew Header text light grey on the light panel, so labels use the default dark text, sections are
-  -- titled GroupBoxes and no text box colours are set (text boxes ignore them, see the Dynamic EQ notes).
-  -- Page 1 Main: Reduction / Bypass and the result. Page 2 Setup: calibration, the room test and its results.
+  -- Native light panel (Designer 10.5 ignored GroupBox Fill and Label Color as text colour); the dark look
+  -- lives in the SVG graph. Status (orange when compromised) is kept as a pin but not drawn: the neutral
+  -- Message box carries the same text.
+  -- Page 1 Main: graph, Reduction / Bypass / RTA, grade, what is applied. Page 2 Setup: calibration, test, results.
   local page = (props["page_index"] and props["page_index"].Value) or 1
   local layout = {}
   local graphics = {}
@@ -148,7 +166,7 @@ function GetControlLayout(props)
   end
   local function Btn(name, pretty, legend, style, x, y, w, color, h)
     layout[name] = {PrettyName = pretty, Style = "Button", ButtonStyle = style, Legend = legend, Position = {x, y},
-      Size = {w, h or 24}, Color = color, FontSize = 10}
+      Size = {w, h or 24}, Color = color, FontSize = 10, CornerRadius = 3}
   end
   local function Panel(h)
     table.insert(graphics, {Type = "GroupBox", StrokeWidth = 0, CornerRadius = 8, Position = {0, 0}, Size = {W, h}})
@@ -164,39 +182,48 @@ function GetControlLayout(props)
       Position = {x, y}, Size = {20, h}}
     Label("Mic", x - 10, y + h + 2, 40, "Center")
   end
-  local function StatusBox(y)
-    layout["Status"] = {PrettyName = "Status", Style = "Text", Position = {6, y}, Size = {W - 12, 40}, FontSize = 10,
-      WordWrap = true}
+  local function MessageBox(y)
+    layout["Message"] = {PrettyName = "Message", Style = "Text", IsReadOnly = true, Position = {6, y},
+      Size = {W - 12, 40}, FontSize = 10, WordWrap = true}
   end
-  local xm = W - 40
 
   if page == 1 then
-    Panel(240)
-    Section("Mic Processing", 34, 150)
-    Label("Reduction", 16, 60, 70)
-    layout["Reduction"] = {PrettyName = "Processing~Reduction", Style = "ComboBox", Position = {92, 56},
-      Size = {130, 26}, FontSize = 11}
-    Btn("Bypass", "Processing~Bypass", "Bypass", "Toggle", 232, 56, 100, {200, 60, 60}, 26)
-    MicMeter(xm, 56, 104)
-    Label("Room grade", 16, 96, 70)
-    GradeBox(92, 92, 130, 26, 12)
-    Label("Speech level", 232, 96, 100, "Left")
-    Field("SpeechLevel", "Processing~Speech Level", 330, 94)
-    layout["Applied"] = {PrettyName = "Processing~Applied", Style = "Text", IsReadOnly = true, Position = {16, 128},
-      Size = {xm - 26, 44}, FontSize = 10, WordWrap = true}
-    StatusBox(192)
+    Panel(420)
+    -- graph (SVG drawn at run time into the button legend) with the mic meter beside it
+    layout["Graph"] = {PrettyName = "Graph", Style = "Button", ButtonStyle = "Momentary", Legend = "",
+      Color = {20, 24, 29}, OffColor = {20, 24, 29}, UnlinkOffColor = true, StrokeWidth = 0, CornerRadius = 6,
+      Margin = 0, Padding = 0, Position = {12, 32}, Size = {GraphW, GraphH}}
+    MicMeter(W - 34, 32, GraphH - 20)
+    -- control strip
+    Label("Reduction", 12, 256, 64)
+    layout["Reduction"] = {PrettyName = "Processing~Reduction", Style = "ComboBox", Position = {82, 252},
+      Size = {112, 26}, FontSize = 11}
+    Btn("Bypass", "Processing~Bypass", "Bypass", "Toggle", 202, 252, 80, {200, 60, 60}, 26)
+    Btn("Rta", "Graph~RTA", "RTA", "Toggle", W - 132, 252, 56, {78, 192, 138}, 26)
+    Btn("RtaPost", "Graph~RTA Post", "Post", "Toggle", W - 70, 252, 58, {156, 122, 214}, 26)
+    -- room summary
+    Label("Room grade", 12, 292, 70)
+    GradeBox(88, 288, 120, 26, 12)
+    Label("Speech RT60 (s)", 214, 292, 100)
+    Field("RT60", "Results~Speech RT60", 318, 290, 60)
+    Label("Speech", 380, 292, 50)
+    Field("SpeechLevel", "Processing~Speech Level", 434, 290, 54)
+    layout["Applied"] = {PrettyName = "Processing~Applied", Style = "Text", IsReadOnly = true, Position = {6, 324},
+      Size = {W - 12, 44}, FontSize = 10, WordWrap = true}
+    MessageBox(374)
     return layout, graphics
   end
 
   -- page 2: Setup
   Panel(420)
   Section("Room Test", 34, 168)
+  local xm = W - 40
   Btn("Calibrate", "Test~Calibrate", "Calibrate", "Trigger", 16, 56, 90)
-  Btn("LaunchTest", "Test~Launch Test", "Launch Test", "Trigger", 112, 56, 100, {0, 160, 120})
-  Btn("Cancel", "Test~Cancel", "Cancel", "Trigger", 218, 56, 70)
-  layout["Measuring"] = {PrettyName = "Test~Measuring", Style = "Led", Position = {298, 60}, Size = {16, 16},
+  Btn("LaunchTest", "Test~Launch Test", "Launch Test", "Trigger", 112, 56, 110, {0, 160, 120})
+  Btn("Cancel", "Test~Cancel", "Cancel", "Trigger", 228, 56, 70)
+  layout["Measuring"] = {PrettyName = "Test~Measuring", Style = "Led", Position = {306, 60}, Size = {16, 16},
     Color = {255, 160, 0}}
-  Label("Testing", 318, 59, 60, "Left")
+  Label("Testing", 326, 59, 60, "Left")
   MicMeter(xm, 54, 122)
   -- prompt row: hidden at run time until Calibrate is pressed
   layout["PromptText"] = {PrettyName = "Test~Prompt", Style = "Text", IsReadOnly = true, Position = {16, 86},
@@ -234,7 +261,10 @@ function GetControlLayout(props)
   Label("Meter limit (s)", 250, 339, 110)
   Field("MeterLimit", "Results~Meter Limit", W - 98, 337)
   layout["AnalysisData"] = {PrettyName = "Results~Analysis Data", Style = "None", Position = {W - 20, 358}, Size = {4, 4}}
-  StatusBox(374)
+  -- Status keeps its pin and code (0 OK / 1 compromised / 2 fault) but is not drawn: the orange box read as
+  -- an alarm; Message shows the same text in neutral colours
+  layout["Status"] = {PrettyName = "Status", Style = "None", Position = {W - 30, 358}, Size = {4, 4}}
+  MessageBox(374)
   return layout, graphics
 end
 
@@ -315,6 +345,7 @@ if Controls then
   Ctl = {}
   Missing = {}
   Rejected = {}
+  BigClamp = {}
   Critical = {}
   Speech = {}
   SpeechNext = 0
@@ -829,7 +860,13 @@ if Controls then
     if lo then
       local v = Clamp(value, lo, hi)
       if v ~= value then
-        Dbg(string.format("%s: %.4g outside %.4g..%.4g, using %.4g", id, value, lo, hi, v))
+        local msg = string.format("%s: %.4g outside %.4g..%.4g, using %.4g", id, value, lo, hi, v)
+        if math.abs(v - value) > 0.1 * (hi - lo) and not BigClamp[id] then
+          BigClamp[id] = true
+          print(msg .. " (far outside the range: check the units)")
+        else
+          Dbg(msg)
+        end
         value = v
       end
     end
@@ -943,6 +980,7 @@ if Controls then
     StatusCode = code
     Controls.Status.Value = code
     Controls.Status.String = text
+    Controls.Message.String = text   -- neutral readout on the panel (Status stays as the pin)
     Dbg("Status " .. code .. ": " .. text)
   end
 
@@ -1022,6 +1060,7 @@ if Controls then
       SetDsp("Exp", "bypass", not s.active)
     end
     Controls.Applied.String = (bypass and "Bypass" or name) .. ": " .. DescribeSettings(s)
+    Dirty = true
     if quiet or Seq then
       return
     end
@@ -1086,7 +1125,7 @@ if Controls then
     if GetCtl("Sine", "mute") then
       SetDsp("Sine", "mute", false)
     end
-    SetDsp("TestGain", "gain", Controls.TestLevel.Value)
+    SetDsp("TestGain", "gain", Seq and Seq.gain or Controls.TestLevel.Value)
     SetDsp("TestGain", "mute", false)
     return true
   end
@@ -1108,7 +1147,7 @@ if Controls then
       SetStatus(2, "Analysis meter not found on the embedded Level Meter. Testing is off.")
       return
     end
-    Seq = {kind = kind, steps = steps, i = 0, bandFloor = {}, bandRt = {}, limits = {}, errors = {}, resp = {}, respN = {},
+    Seq = {kind = kind, gain = Controls.TestLevel.Value, steps = steps, i = 0, bandFloor = {}, bandRt = {}, limits = {}, errors = {}, resp = {}, respN = {},
       micPeak = -200}
     for b = 1, #Bands do
       Seq.bandRt[b] = {}
@@ -1259,8 +1298,17 @@ if Controls then
   end
 
   function UpdateButtons()
-    Controls.LaunchTest.IsDisabled = Seq ~= nil or not CalValid()
+    local off = Seq ~= nil or not CalValid()
+    Controls.LaunchTest.IsDisabled = off
     Controls.Calibrate.IsDisabled = Seq ~= nil
+    -- the legend says why, in case a panel or UCI copy does not grey out
+    if Seq ~= nil then
+      Controls.LaunchTest.Legend = "Testing..."
+    elseif off then
+      Controls.LaunchTest.Legend = "Calibrate First"
+    else
+      Controls.LaunchTest.Legend = "Launch Test"
+    end
   end
 
   -- a finished test uses up the calibration: the next test needs a new one
@@ -1291,9 +1339,9 @@ if Controls then
     if s.kind == "cal" then
       local floor = s.bandFloor[CalTone] or DefaultFloor
       local headroom = (s.calLevel or -100) - floor
-      local ok, text = GainVerdict(headroom, s.micPeak > -200 and s.micPeak or nil, Controls.TestLevel.Value)
+      local ok, text = GainVerdict(headroom, s.micPeak > -200 and s.micPeak or nil, s.gain)
       CalOk = ok
-      CalLevel = Controls.TestLevel.Value
+      CalLevel = s.gain   -- the gain it actually played at
       Controls.GainCheck.String = text
       Controls.GainOk.Boolean = ok
       if s.broadFloor then
@@ -1329,10 +1377,11 @@ if Controls then
     local speechRt = SpeechRt(bandRt)
     local limit = #s.limits > 0 and Median(s.limits) or 0
     for b = 1, #Bands do
-      Controls.BandRT[b].Value = bandRt[b]
+      Controls.BandRT[b].Value = Clamp(bandRt[b], 0, 10)
     end
+    speechRt = Clamp(speechRt, 0, 10)
     Controls.RT60.Value = speechRt
-    Controls.MeterLimit.Value = limit
+    Controls.MeterLimit.Value = Clamp(limit, 0, 10)
     if s.broadFloor then
       Controls.NoiseFloor.Value = Clamp(Median(s.broadFloor), -100, 20)
     end
@@ -1346,6 +1395,7 @@ if Controls then
       names[#names + 1] = FreqText(p.f)
     end
     Controls.Problems.String = #names > 0 and table.concat(names, ", ") or "None found"
+    Dirty = true
     EndRun(true, string.format("Test done: room %s, speech RT60 %.2f s, %d problem frequencies", grade, speechRt, #problems))
     if MeterLimited then
       SetStatus(1, string.format("Room %s, speech RT60 %.2f s is an upper bound: the meter itself decays in %.2f s.%s", grade,
@@ -1393,13 +1443,386 @@ if Controls then
       if db then
         Controls.MicLevel.Value = db
       end
-      StepTick(db, adb, ReadMeter("LoopMeter"))
+      local ok, err = pcall(StepTick, db, adb, ReadMeter("LoopMeter"))
+      if not ok then
+        print("Run error: " .. tostring(err))
+        EndRun(false, "Internal error during the run: " .. tostring(err))
+      end
       return
     end
     if db ~= nil then
       Controls.MicLevel.Value = db
       TrackSpeech(db)
     end
+  end
+
+  --*** Graph: live RTA + processing curve, drawn as SVG text into the Graph button legend ***
+  -- LiteSvg: the EzSVG subset Vivo~Dynamic EQ uses, writing SVG strings straight away. Real EzSVG on every
+  -- frame hit the Core's "Max execution limits exceeded" (Dynamic EQ 0.2.4.0). Static layers are cached.
+  rapidjson = require("rapidjson")
+  LiteSvg = {}
+  function SvgAttrs(style)
+    if not style then
+      return ""
+    end
+    local out = {}
+    for k, v in pairs(style) do
+      out[#out + 1] = " " .. (k:gsub("_", "-")) .. '="' .. tostring(v) .. '"'
+    end
+    return table.concat(out)
+  end
+  function SvgEsc(t)
+    return (tostring(t):gsub("&", "&amp;"):gsub("<", "&lt;"):gsub(">", "&gt;"))
+  end
+  SvgContainer = {}
+  SvgContainer.__index = SvgContainer
+  function SvgContainer:add(el)
+    self.parts[#self.parts + 1] = el.s or el:toString()
+    self.cache = nil
+  end
+  function SvgContainer:toString()
+    if not self.cache then
+      self.cache = self.open .. table.concat(self.parts) .. self.close
+    end
+    return self.cache
+  end
+  function LiteSvg.Group(style)
+    return setmetatable({parts = {}, open = "<g" .. SvgAttrs(style) .. ">", close = "</g>"}, SvgContainer)
+  end
+  function LiteSvg.Document(w, h, bg)
+    local open = string.format('<svg xmlns="http://www.w3.org/2000/svg" width="%d" height="%d" viewBox="0 0 %d %d">',
+      w, h, w, h)
+    if bg then
+      open = open .. '<rect width="100%" height="100%" fill="' .. bg .. '"/>'
+    end
+    return setmetatable({parts = {}, open = open, close = "</svg>"}, SvgContainer)
+  end
+  function LiteSvg.Line(x1, y1, x2, y2, style)
+    return {s = '<line x1="' .. x1 .. '" y1="' .. y1 .. '" x2="' .. x2 .. '" y2="' .. y2 .. '"' .. SvgAttrs(style) .. "/>"}
+  end
+  function LiteSvg.Circle(cx, cy, r, style)
+    return {s = '<circle cx="' .. cx .. '" cy="' .. cy .. '" r="' .. r .. '"' .. SvgAttrs(style) .. "/>"}
+  end
+  function LiteSvg.Polygon(points, style)
+    return {s = '<polygon points="' .. table.concat(points, " ") .. '"' .. SvgAttrs(style) .. "/>"}
+  end
+  function LiteSvg.Polyline(points, style)
+    return {s = '<polyline points="' .. table.concat(points, " ") .. '"' .. SvgAttrs(style) .. "/>"}
+  end
+  function LiteSvg.Text(txt, x, y, style)
+    return {s = '<text x="' .. x .. '" y="' .. y .. '"' .. SvgAttrs(style) .. ">" .. SvgEsc(txt) .. "</text>"}
+  end
+
+  GW, GH = GraphW, GraphH
+  PL, PR, PT, PB = 30, 30, 22, 18      -- top margin holds the per-band RT60 labels
+  PW, PH = GW - PL - PR, GH - PT - PB
+  FMin, FMax = 20, 20000
+  LogSpan = math.log(FMax / FMin, 10)
+  DbRange = 18                         -- processing curve, left axis
+  RtaLo, RtaHi = -90, -10              -- RTA, right axis
+  NumPts = 100
+  GraphRate = 0.1
+  Font = {font_size = 9, font_family = "Roboto"}
+
+  function R1(v)
+    return math.floor(v * 10 + 0.5) / 10
+  end
+  function XFreq(f)
+    return PL + PW * math.log(f / FMin, 10) / LogSpan
+  end
+  function YDb(db)
+    return PT + PH * (DbRange - Clamp(db, -DbRange, DbRange)) / (2 * DbRange)
+  end
+  function YRta(db)
+    return PT + PH * (RtaHi - Clamp(db, RtaLo, RtaHi)) / (RtaHi - RtaLo)
+  end
+  function Txt(g, txt, x, y, style)
+    local st = {}
+    for k, v in pairs(Font) do
+      st[k] = v
+    end
+    for k, v in pairs(style or {}) do
+      st[k] = v
+    end
+    g:add(LiteSvg.Text(txt, R1(x), R1(y), st))
+  end
+
+  CurveF = {}
+  for i = 1, NumPts do
+    CurveF[i] = FMin * (FMax / FMin) ^ ((i - 1) / (NumPts - 1))
+  end
+
+  -- processing response (dB) at f for applied settings st: 12 dB/oct high-pass + the PEQ bells
+  -- (bell = 1 + (g - 1) * 2nd-order band-pass, the shape Vivo~Dynamic EQ draws)
+  function CurveDb(st, f)
+    if not st or not st.active then
+      return 0
+    end
+    local x = f / st.hpf
+    local db = 10 * math.log(x ^ 4 / (1 + x ^ 4), 10)
+    for _, e in ipairs(st.eq) do
+      local n = 2 ^ e.bw
+      local q = math.sqrt(n) / (n - 1)
+      local r = f / e.f
+      local a = r / q
+      local dr = 1 - r * r
+      local d = dr * dr + a * a
+      local k = 10 ^ (e.gain / 20) - 1
+      local re = 1 + k * a * a / d
+      local im = k * a * dr / d
+      db = db + 10 * math.log(re * re + im * im, 10)
+    end
+    return db
+  end
+
+  function BuildGrid()
+    local g = LiteSvg.Group()
+    for _, dec in ipairs({10, 100, 1000, 10000}) do
+      for m = 2, 9 do
+        local f = dec * m
+        if f > FMin and f < FMax then
+          local x = R1(XFreq(f))
+          g:add(LiteSvg.Line(x, PT, x, PT + PH, {stroke = "#20262D", stroke_width = 1}))
+        end
+      end
+    end
+    local majors = {{20, "20"}, {50, "50"}, {100, "100"}, {200, "200"}, {500, "500"}, {1000, "1k"},
+      {2000, "2k"}, {5000, "5k"}, {10000, "10k"}, {20000, "20k"}}
+    for _, m in ipairs(majors) do
+      local x = R1(XFreq(m[1]))
+      g:add(LiteSvg.Line(x, PT, x, PT + PH, {stroke = "#2E3742", stroke_width = 1}))
+      local anchor = m[1] == FMin and "start" or (m[1] == FMax and "end" or "middle")
+      Txt(g, m[2], x, GH - 5, {fill = "#7D8894", text_anchor = anchor})
+    end
+    for db = -DbRange, DbRange, 6 do
+      local y = R1(YDb(db))
+      g:add(LiteSvg.Line(PL, y, PL + PW, y, {stroke = db == 0 and "#4A5664" or "#2A323C", stroke_width = 1}))
+      Txt(g, (db > 0 and "+" or "") .. db, PL - 4, y + 3, {fill = "#7D8894", text_anchor = "end"})
+    end
+    return g
+  end
+
+  function BuildRtaAxis()
+    local g = LiteSvg.Group()
+    for db = RtaLo, RtaHi, 20 do
+      Txt(g, tostring(db), PL + PW + 4, YRta(db) + 3, {fill = "#4E9C7A", text_anchor = "start"})
+    end
+    return g
+  end
+
+  GridGroup = BuildGrid()
+  RtaAxisGroup = BuildRtaAxis()
+  Dirty = true
+  GraphNote = nil
+
+  -- RTA: Designer 10.5 (Vivo~Dynamic EQ dump) exposes RtaBP.rms (.Values per band) and RtaBP.frequency
+  Rta = {disp = {}, freqs = {}, probed = false}
+  for i = 1, RtaBands do
+    Rta.disp[i] = RtaLo
+    Rta.freqs[i] = RtaCenter(i, RtaBands)
+  end
+
+  function ProbeRta()
+    Rta.probed = true
+    Rta.arr = TryCtl("RtaBP", "rms") or TryCtl("RtaBP", "levels") or TryCtl("RtaBP", "level")
+    if not Rta.arr then
+      GraphNote = "RTA levels not found: send the 'RtaBP controls' line from Debug Output"
+      DumpBlock("RtaBP")
+      return
+    end
+    local fc = TryCtl("RtaBP", "frequency")
+    local ok, fv = pcall(function() return fc and fc.Values end)
+    if ok and type(fv) == "table" and #fv == RtaBands then
+      for i = 1, RtaBands do
+        local f = tonumber(fv[i])
+        if f and f > 0 then
+          Rta.freqs[i] = f
+        end
+      end
+    end
+  end
+
+  function RtaLevel(i)
+    local ok, v = pcall(function()
+      local vals = Rta.arr.Values
+      if type(vals) == "table" and vals[i] ~= nil then
+        return vals[i]
+      end
+      return Rta.arr[i].Value
+    end)
+    return ok and tonumber(v) or nil
+  end
+
+  -- read the RTA: rise at once, fall gently so it does not flicker
+  function UpdateRta()
+    if not Rta.probed then
+      ProbeRta()
+    end
+    if not Rta.arr then
+      return
+    end
+    for i = 1, RtaBands do
+      local v = RtaLevel(i)
+      if v then
+        local d = Rta.disp[i]
+        Rta.disp[i] = v >= d and v or d + (v - d) * 0.35
+      end
+    end
+  end
+
+  -- write an optional embedded control (RTA selector): no Missing/Status entry when absent
+  function SetOpt(block, name, v)
+    local c = TryCtl(block, name)
+    if c == nil then
+      return
+    end
+    if type(v) == "boolean" then
+      c.Boolean = v
+    else
+      c.Value = v
+    end
+  end
+
+  -- RtaSel input 1 = Mic In (Pre), input 2 = processed mic (Post)
+  function ApplyRtaSource()
+    local post = Controls.RtaPost.Boolean
+    for i = 1, 2 do
+      SetOpt("RtaSel", "input." .. i .. ".output.1.mute", false)
+      SetOpt("RtaSel", "input." .. i .. ".output.1.gain", 0)
+      SetOpt("RtaSel", "input." .. i .. ".gain", 0)
+      SetOpt("RtaSel", "input." .. i .. ".mute", (i == 2) ~= post)
+    end
+    SetOpt("RtaSel", "output.1.gain", 0)
+    SetOpt("RtaSel", "output.1.mute", false)
+  end
+
+  function DrawRta(doc)
+    local line = {}
+    for i = 1, RtaBands do
+      local f = Rta.freqs[i]
+      if f >= FMin * 0.89 and f <= FMax * 1.12 then
+        line[#line + 1] = R1(Clamp(XFreq(f), PL, PL + PW))
+        line[#line + 1] = R1(YRta(Rta.disp[i]))
+      end
+    end
+    if #line < 4 then
+      return
+    end
+    local yb = R1(PT + PH)
+    local area = {}
+    for i = 1, #line do
+      area[i] = line[i]
+    end
+    area[#area + 1] = line[#line - 1]
+    area[#area + 1] = yb
+    area[#area + 1] = line[1]
+    area[#area + 1] = yb
+    local post = Controls.RtaPost.Boolean
+    local col = post and "#9C7AD6" or "#4EC08A"
+    doc:add(LiteSvg.Polygon(area, {fill = col, fill_opacity = 0.22, stroke = "none"}))
+    doc:add(LiteSvg.Polyline(line, {fill = "none", stroke = col, stroke_width = 1.2, stroke_opacity = 0.85}))
+    doc:add(RtaAxisGroup)
+    Txt(doc, post and "RTA POST" or "RTA PRE", PL + 6, PT + 12, {fill = col, font_size = 10, font_weight = "bold"})
+  end
+
+  GradeColors = {Excellent = "#4EC08A", Good = "#8BCB5A", Fair = "#E0B040", Poor = "#E06A5A"}
+
+  -- static layer: processing curve, the cuts, and the measured RT60 per band. Rebuilt only when Dirty.
+  function BuildStatic()
+    local g = LiteSvg.Group()
+    local st = AppliedSettings
+    local pts = {}
+    for i = 1, NumPts do
+      pts[#pts + 1] = R1(XFreq(CurveF[i]))
+      pts[#pts + 1] = R1(YDb(CurveDb(st, CurveF[i])))
+    end
+    local y0 = R1(YDb(0))
+    local area = {}
+    for i = 1, #pts do
+      area[i] = pts[i]
+    end
+    area[#area + 1] = pts[#pts - 1]
+    area[#area + 1] = y0
+    area[#area + 1] = pts[1]
+    area[#area + 1] = y0
+    local col = (st and st.active) and "#5FB3FF" or "#6B7783"
+    g:add(LiteSvg.Polygon(area, {fill = col, fill_opacity = 0.12, stroke = "none"}))
+    g:add(LiteSvg.Polyline(pts, {fill = "none", stroke = col, stroke_width = 2}))
+    if st and st.active then
+      local lastX, below = -100, true
+      for _, e in ipairs(st.eq) do
+        local x = R1(XFreq(e.f))
+        local y = R1(YDb(CurveDb(st, e.f)))
+        g:add(LiteSvg.Circle(x, y, 4, {fill = "#14181D", stroke = "#FFB347", stroke_width = 2}))
+        -- labels closer than ~40 px alternate below / above the marker so they never overlap
+        below = (x - lastX >= 40) or not below
+        lastX = x
+        Txt(g, FreqText(e.f), x, below and (y + 15) or (y - 9), {fill = "#FFB347", text_anchor = "middle"})
+      end
+    end
+    -- measured RT60 per octave along the top, coloured by the grade that value alone would get
+    for b, f in ipairs(Bands) do
+      local rt = Controls.BandRT[b].Value
+      if rt > 0 then
+        Txt(g, string.format("%.2fs", rt), XFreq(f), 14, {fill = GradeColors[GradeFor(rt)] or "#C8D0D8",
+          text_anchor = "middle", font_weight = "bold"})
+      end
+    end
+    return g:toString()
+  end
+
+  function Draw()
+    if Dirty or not StaticLayer then
+      Dirty = false
+      StaticLayer = BuildStatic()
+    end
+    local doc = LiteSvg.Document(GW, GH, "#14181D")
+    doc:add(GridGroup)
+    if Controls.Rta.Boolean then
+      DrawRta(doc)
+    end
+    doc:add({s = StaticLayer})
+    if Seq and Seq.st and Seq.st.kind ~= "floor" then
+      local fc = GetCtl("Sine", "frequency")
+      local f = fc and fc.Value or 0
+      if f > 0 then
+        local x = R1(XFreq(Clamp(f, FMin, FMax)))
+        doc:add(LiteSvg.Line(x, PT, x, PT + PH, {stroke = "#FFB347", stroke_width = 2, stroke_opacity = 0.8}))
+      end
+    end
+    if Seq then
+      Txt(doc, Seq.kind == "cal" and "CALIBRATING" or "TESTING", PL + PW - 6, PT + 12,
+        {fill = "#FFB347", font_size = 11, font_weight = "bold", text_anchor = "end"})
+    elseif Controls.Bypass.Boolean then
+      Txt(doc, "BYPASSED", PL + PW - 6, PT + 12, {fill = "#E06A5A", font_size = 11, font_weight = "bold",
+        text_anchor = "end"})
+    end
+    if GraphNote then
+      Txt(doc, GraphNote, PL + 6, PT + PH - 6, {fill = "#E06A5A", font_size = 10})
+    end
+    Controls.Graph.Legend = rapidjson.encode({DrawChrome = false, IconData = Crypto.Base64Encode(doc:toString())})
+  end
+
+  function SafeDraw()
+    local ok, err = pcall(Draw)
+    if not ok then
+      GraphNote = "Draw: " .. tostring(err)
+      print(GraphNote)
+      pcall(Draw)
+    end
+  end
+
+  -- redraw at GraphRate while the RTA or a run is live, otherwise only when something changed
+  GraphTimer = Timer.New()
+  GraphTimer.EventHandler = function()
+    local live = Controls.Rta.Boolean
+    if live then
+      UpdateRta()
+    end
+    if live or Dirty or Seq or GraphWasLive then
+      SafeDraw()
+    end
+    GraphWasLive = live or Seq ~= nil
   end
 
   --*** Handlers ***
@@ -1426,7 +1849,7 @@ if Controls then
   end
   Controls.PromptCancel.EventHandler = function()
     HidePrompt()
-    SetStatus(StatusCode == 2 and 2 or 0, "Calibration cancelled")
+    ApplyProcessing()   -- restores the normal status (default values, meter limit, missing names)
   end
   Controls.LaunchTest.EventHandler = function()
     if Seq then
@@ -1446,33 +1869,49 @@ if Controls then
   Controls.Cancel.EventHandler = function()
     HidePrompt()
     if Seq then
-      EndRun(false, "Test cancelled")
+      EndRun(false, Seq.kind == "cal" and "Calibration cancelled" or "Test cancelled")
     end
   end
   Controls.TestLevel.EventHandler = function()
     if CalOk and CalLevel ~= Controls.TestLevel.Value then
       ClearCalibration("Test Output Gain changed: Calibrate again")
     end
-    UpdateButtons()
+    UpdateButtons()   -- a run in progress keeps the gain it started with (Seq.gain)
   end
   Controls.MuteMicWhileMeasuring.EventHandler = function()
     if Seq then
       SetDsp("OutGain", "mute", Controls.MuteMicWhileMeasuring.Boolean)
     end
   end
+  Controls.Rta.EventHandler = function()
+    Dirty = true
+  end
+  Controls.RtaPost.EventHandler = function()
+    ApplyRtaSource()
+    Dirty = true
+  end
   Tick.EventHandler = OnTick
 
   --*** Init ***
+  -- one start-up step; an error is printed and the rest still runs (a throw here used to skip the button state)
+  function Step(name, fn)
+    local ok, err = pcall(fn)
+    if not ok then
+      print("Start-up step " .. name .. " failed: " .. tostring(err))
+    end
+  end
+
   function Initialize()
     print(PluginInfo.Name .. " starting")
-    ProbeControls()
-    SlowMeters = FastMeters()
+    UpdateButtons()
+    HidePrompt()
+    print("LaunchTest disabled = " .. tostring(Controls.LaunchTest.IsDisabled))
+    Step("ProbeControls", ProbeControls)
+    Step("FastMeters", function() SlowMeters = FastMeters() end)
     Controls.Reduction.Choices = ReductionNames
     Controls.Measuring.Boolean = false
     Controls.GainOk.Boolean = false
     Controls.GainCheck.String = "Press Calibrate"
-    UpdateButtons()
-    HidePrompt()
     Analysis.problems = DecodeProblems(Controls.AnalysisData.String)
     MeterLimited = Controls.MeterLimit.Value > 0 and Controls.RT60.Value > 0
       and Controls.RT60.Value < Controls.MeterLimit.Value * MeterMargin
@@ -1483,7 +1922,10 @@ if Controls then
     SetDsp("OutGain", "mute", false)
     SetDsp("OutGain", "gain", 0)
     ApplyProcessing()
+    Step("RTA", ApplyRtaSource)
+    Step("Graph", SafeDraw)
     Tick:Start(TickIdle)
+    GraphTimer:Start(GraphRate)
   end
   Initialize()
 end
